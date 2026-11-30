@@ -3,7 +3,8 @@
  * sidebar panel and runs the local workflow scripts on request.
  */
 import { existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync, statSync, unlinkSync, copyFileSync, rmSync } from 'node:fs'
-import { spawn, spawnSync, execFileSync } from 'node:child_process'
+import { spawn, spawnSync, execFileSync, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { ensureProject, findProject, ensureDoneDir, listProjects, touchProject, projectsRoot, doneRoot } from './project.js'
 import path from 'node:path'
 import os from 'node:os'
@@ -248,6 +249,22 @@ function probePython(cmd) {
   return null
 }
 
+// 异步版:起 python 约 70–150ms,同步版会把 DSH 主线程卡住(点按钮要等一秒就是这个)。
+// 面板里的「探环境/查依赖/算成本」一律走异步,别再用 execFileSync。
+const execFileAsync = promisify(execFile)
+const PY_VERSION_CODE = 'import sys;print("%d.%d" % sys.version_info[:2])'
+
+async function probePythonAsync(cmd) {
+  try {
+    const { stdout } = await execFileAsync(cmd, ['-c', PY_VERSION_CODE],
+      { encoding: 'utf8', timeout: 20000, windowsHide: true })
+    const out = String(stdout || '').trim()
+    const [maj, min] = out.split('.').map(Number)
+    if (maj === 3 && min >= 9) return { path: cmd, version: out }
+  } catch (e) { /* 不可用 */ }
+  return null
+}
+
 function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg }) {
   const out = []
   const add = (p, source) => { if (p) out.push({ path: p, source }) }
@@ -304,6 +321,35 @@ export function resolveRuntime({ pythonPath, scriptsDir, toolScriptsDir, config,
   return { python: py, scripts: sd, pluginDir }
 }
 
+/** resolveRuntime 的异步版:探测 python 时不阻塞主线程。 */
+export async function resolveRuntimeAsync({ pythonPath, scriptsDir, toolScriptsDir, config, refresh } = {}) {
+  const cfg = config || {}
+  const pluginDir = toolScriptsDir ? path.dirname(toolScriptsDir) : null
+  const cacheKey = [pythonPath, pluginDir, cfg.envDir || ''].join('|')
+  let py = refresh ? null : _PY_CACHE.get(cacheKey)
+  if (!py) {
+    py = { path: cfg.pythonPath || 'python', version: '', source: '未找到', ok: false }
+    for (const c of pythonCandidates({
+      pythonPath: cfg.pythonPath || pythonPath, pluginDir, envDir: cfg.envDir,
+    })) {
+      if (!isCommandName(c.path) && !existsSync(c.path)) continue
+      if (existsSync(c.path) || isCommandName(c.path)) {
+        const p = await probePythonAsync(c.path)
+        if (p) {
+          py = { ...p, source: c.source, ok: true }
+          break
+        }
+      }
+    }
+    _PY_CACHE.set(cacheKey, py)
+  }
+  let sd = { dir: scriptsDir || '', source: '插件配置' }
+  if (!sd.dir || !existsSync(path.join(sd.dir, 'ocr_regions.py'))) {
+    sd = { dir: path.join(pluginDir || '.', 'scripts'), source: '插件自带' }
+  }
+  return { python: py, scripts: sd, pluginDir }
+}
+
 /** 检查依赖包(用 importlib.util.find_spec,不会真的加载 torch)。 */
 export function checkDeps(pythonPath) {
   const code = 'import importlib.util,json;mods=' + JSON.stringify(DEP_MODULES.map((d) => d.pkg)) +
@@ -320,6 +366,31 @@ export function checkDeps(pythonPath) {
   return DEP_MODULES.map((d) => ({ ...d, ok: !!map[d.pkg] }))
 }
 
+// checkDeps 的异步版 + 60 秒内存缓存(查依赖约 120ms,缓存后瞬间返回)
+const _DEPS_CACHE = new Map()
+const DEPS_TTL_MS = 60 * 1000
+
+export async function checkDepsAsync(pythonPath) {
+  const key = String(pythonPath || '')
+  const hit = _DEPS_CACHE.get(key)
+  const now = Date.now()
+  if (hit && now - hit.at < DEPS_TTL_MS) return hit.value
+  const code = 'import importlib.util,json;mods=' + JSON.stringify(DEP_MODULES.map((d) => d.pkg)) +
+    ';print(json.dumps({m: bool(importlib.util.find_spec(m)) for m in mods}))'
+  let map = {}
+  try {
+    const { stdout } = await execFileAsync(pythonPath, ['-c', code],
+      { encoding: 'utf8', timeout: 60000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 })
+    const lines = String(stdout || '').trim().split('\n')
+    map = JSON.parse(lines[lines.length - 1])
+  } catch (e) {
+    map = {}
+  }
+  const value = DEP_MODULES.map((d) => ({ ...d, ok: !!map[d.pkg] }))
+  _DEPS_CACHE.set(key, { at: now, value })
+  return value
+}
+
 /** 读图片宽高(用 venv 的 PIL,结果按「路径+大小+修改时间」缓存)。 */
 const IMAGE_SIZE_CACHE = new Map()
 function imageSizeOf(pythonPath, file) {
@@ -334,6 +405,27 @@ function imageSizeOf(pythonPath, file) {
       { encoding: 'utf8', timeout: 20000, windowsHide: true },
     )
     const parts = out.trim().split(/\s+/)
+    const r = { w: parseInt(parts[0], 10) || 0, h: parseInt(parts[1], 10) || 0 }
+    IMAGE_SIZE_CACHE.set(key, r)
+    return r
+  } catch (e) {
+    return { w: 0, h: 0 }
+  }
+}
+
+/** imageSizeOf 的异步版(算成本时要读 3 张图,同步会卡 450ms 左右)。 */
+async function imageSizeOfAsync(pythonPath, file) {
+  try {
+    const st = statSync(file)
+    const key = file + '|' + st.size + '|' + st.mtimeMs
+    const hit = IMAGE_SIZE_CACHE.get(key)
+    if (hit) return hit
+    const { stdout } = await execFileAsync(
+      pythonPath,
+      ['-c', 'import sys;from PIL import Image;im=Image.open(sys.argv[1]);print(im.size[0], im.size[1])', file],
+      { encoding: 'utf8', timeout: 20000, windowsHide: true },
+    )
+    const parts = String(stdout || '').trim().split(/\s+/)
     const r = { w: parseInt(parts[0], 10) || 0, h: parseInt(parts[1], 10) || 0 }
     IMAGE_SIZE_CACHE.set(key, r)
     return r
@@ -530,9 +622,9 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
     }
   }
 
-  function infra(workRoot) {
-    const py = pickPython()
-    const deps = checkDeps(py.path)
+  async function infra(workRoot) {
+    const py = await pickPythonAsync()
+    const deps = await checkDepsAsync(py.path)
     const items = [
       { label: 'Python 环境' + (py.version ? '(' + py.version + ')' : ''), ok: !!py.version },
       ...deps.map((d) => ({ label: d.label, ok: d.ok })),
@@ -550,6 +642,16 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
 
   function pickPython(refresh) {
     const rt = resolveRuntime({
+      pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
+      config: { ...(config || {}), envDir: envDirCfg() }, refresh,
+    })
+    if (refresh) _PY_CACHE.clear()
+    return rt.python
+  }
+
+  /** 异步版 pickPython(面板命中率最高的一个慢点,改完主线程不再被卡)。 */
+  async function pickPythonAsync(refresh) {
+    const rt = await resolveRuntimeAsync({
       pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
       config: { ...(config || {}), envDir: envDirCfg() }, refresh,
     })
@@ -1329,8 +1431,8 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
 
     // 运行环境:状态(自动探测 Python + 依赖)
     if (name === 'setup/status') {
-      const py = pickPython(true)
-      const deps = checkDeps(py.path)
+      const py = await pickPythonAsync(true)
+      const deps = await checkDepsAsync(py.path)
       const missing = REQUIRED_SCRIPTS.filter((f) => !existsSync(path.join(scriptsDir, f)))
       const venvDir = path.join(PLUGIN_DIR || '.', '_venv')
       const venvPy = process.platform === 'win32'
@@ -2032,9 +2134,9 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         const picks = files.length <= 3
           ? files
           : [files[0], files[Math.floor(files.length / 2)], files[files.length - 1]]
-        sizes = picks
-          .map((f) => imageSizeOf(pythonPath, path.join(folder, f.file)))
-          .filter((sz) => sz.w > 0)
+        sizes = (await Promise.all(
+          picks.map((f) => imageSizeOfAsync(pythonPath, path.join(folder, f.file))),
+        )).filter((sz) => sz.w > 0)
       }
       if (!sizes.length) sizes = [{ w: 1280, h: 1830 }]
       const toks = sizes.map((sz) => tokOf(sz.w, sz.h))
@@ -2065,7 +2167,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
 
     if (name === 'infra') {
       const root = url.searchParams.get('root')
-      return json(res, 200, infra(root || path.dirname(scriptsDir)))
+      return json(res, 200, await infra(root || path.dirname(scriptsDir)))
     }
 
     if (name === 'failure-report') {
@@ -2073,7 +2175,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       // 用 spawnSync 而不是 execFileSync:脚本在「0 框」时返回 exit=2,execFileSync 会抛异常导致误报"没有报告"。
       const _frPage = url.searchParams.get('page') || ''
       const pd = projDir(folder)
-      const py = pickPython(true)
+      const py = await pickPythonAsync(true)
       const script = scriptPath('failure_report.py')
       const _runFR = (args) => {
         if (!(py && py.path && existsSync(script))) return { spawn: false, error: '找不到 Python 或 failure_report.py' }
