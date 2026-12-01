@@ -60,8 +60,14 @@ class MarkTool:
         self.title_font = tk.StringVar(value='')
         self._font_combo = {}
         # 软件内记忆:每种类型各自记住「原文处理」和「GPU」选择
-        self._cover_mem = {'body': 'cover', 'plain': 'erase', 'title': 'cover'}
-        self._gpu_mem = {'body': False, 'plain': False, 'title': False}
+        _ui0 = _load_ui_cfg()
+        self._cover_mem = dict({'body': 'cover', 'plain': 'overlay', 'title': 'cover'},
+                               **(_ui0.get('coverMem') or {}))
+        self._gpu_mem = dict({'body': False, 'plain': False, 'title': False},
+                             **(_ui0.get('gpuMem') or {}))
+        # 记忆使用:勾选后,切换类型再切回来保留该类型上次的选择
+        self.remember = tk.BooleanVar(value=bool(_ui0.get('rememberErase', True)))
+        self._cover_default = {'body': 'cover', 'plain': 'overlay', 'title': 'cover'}
         self._undo_stack = []
         self._sel = None          # 当前选中的框下标(点选框后可实时改设置)
         self._syncing = False     # 防止设置变量联动时递归
@@ -677,9 +683,12 @@ class MarkTool:
         self.sfx.set(k == 'plain')
         self._syncing = True
         try:
-            self.cover.set('overlay' if k == 'plain'
-                           else self._cover_mem.get(k, 'cover'))
-            self.gpu.set(bool(self._gpu_mem.get(k, False)))
+            if self.remember.get():
+                self.cover.set(self._cover_mem.get(k, self._cover_default.get(k, 'cover')))
+                self.gpu.set(bool(self._gpu_mem.get(k, False)))
+            else:
+                self.cover.set(self._cover_default.get(k, 'cover'))
+                self.gpu.set(False)
         finally:
             self._syncing = False
         self._rebuild_cover_ui()
@@ -697,7 +706,12 @@ class MarkTool:
                 if _plain and val == 'cover':
                     rb.config(state='disabled')   # 拟声词不允许色块覆盖
                 rb.pack(side=tk.LEFT)
-            self._gpu_chk = tk.Checkbutton(self._cover_frame, text="GPU去字", variable=self.gpu)
+            self._gpu_chk = tk.Checkbutton(self._cover_frame, text="GPU去字", variable=self.gpu,
+                                           command=self._on_cover_change)
+            self._rem_chk = tk.Checkbutton(self._cover_frame, text="记忆使用",
+                                           variable=self.remember,
+                                           command=self._on_remember_toggle)
+            self._rem_chk.pack(side=tk.LEFT, padx=(8, 0))
             self._on_cover_change()
         except Exception:
             pass
@@ -705,16 +719,18 @@ class MarkTool:
     def _on_cover_change(self, *_):
         """只有选「抹除」时才显示 GPU 去字;并记住该类型的选择。"""
         k = self.kind.get()
-        if k == 'plain':
-            # 拟声词:默认直盖,不记忆覆盖方式
-            try:
-                if self.cover.get() != 'overlay':
-                    self.cover.set('overlay')
-            except Exception:
-                pass
-        else:
+        if self.remember.get():
             self._cover_mem[k] = self.cover.get()
-        self._gpu_mem[k] = bool(self.gpu.get())
+            self._gpu_mem[k] = bool(self.gpu.get())
+        # GPU 勾选同步到全局擦除开关,嵌字时真的生效
+        try:
+            self.use_lama.set(bool(self.gpu.get()))
+        except Exception:
+            pass
+        try:
+            _save_ui_cfg({'coverMem': dict(self._cover_mem), 'gpuMem': dict(self._gpu_mem)})
+        except Exception:
+            pass
         # GPU 勾选框的显隐:仅「抹除」时出现
         try:
             if self.cover.get() == 'erase':
@@ -731,6 +747,19 @@ class MarkTool:
             return
         try:
             self._gpu_mem[self.kind.get()] = bool(self.gpu.get())
+        except Exception:
+            pass
+
+    def _on_remember_toggle(self, *_):
+        # 记忆开关:立即持久化;打开时把当前类型的选择也记下来
+        k = self.kind.get()
+        if self.remember.get():
+            self._cover_mem[k] = self.cover.get()
+            self._gpu_mem[k] = bool(self.gpu.get())
+        try:
+            _save_ui_cfg({'rememberErase': bool(self.remember.get()),
+                          'coverMem': dict(self._cover_mem),
+                          'gpuMem': dict(self._gpu_mem)})
         except Exception:
             pass
 
@@ -2072,9 +2101,10 @@ class MarkTool:
         env['EASYOCR_MODULE_PATH'] = os.path.join(BASE, '_easyocr')
         env['PYTHONIOENCODING'] = 'utf-8'
         try:
-            _ui = _load_ui_cfg()
-            env['MANGA_BUBBLE_ERASE'] = '1' if _ui.get('bubbleErase', True) else '0'
-            env['MANGA_SFX_ERASE'] = '1' if _ui.get('sfxErase', False) else '0'
+            # 正文/拟声是否抹除原字,由工作区里「原文处理」按类型的选择决定
+            _cm = _load_ui_cfg().get('coverMem') or {}
+            env['MANGA_BUBBLE_ERASE'] = '1' if _cm.get('body', 'cover') == 'erase' else '0'
+            env['MANGA_SFX_ERASE'] = '1' if _cm.get('plain', 'overlay') == 'erase' else '0'
         except Exception:
             pass
         return here, vpy, env
@@ -2962,6 +2992,29 @@ def _bridge_call(pathname, body=None, timeout=30):
         return False, str(e)
 
 
+def _bridge_json(pathname, body=None, timeout=120):
+    """像 _bridge_call,但不要求返回体带 ok:true(panel 的 setup/status 就没有)。
+    返回 (dict|None, 错误文本)。"""
+    import urllib.request
+    info = _dsh_bridge_info()
+    if not info:
+        return None, 'DSH 未在运行(找不到本机桥)'
+    url = 'http://127.0.0.1:%d%s' % (info['port'], pathname)
+    data = None
+    headers = {'x-manga-token': info['token']}
+    method = 'GET'
+    if body is not None:
+        data = json.dumps(body).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+        method = 'POST'
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8', 'replace')), ''
+    except Exception as e:
+        return None, str(e)
+
+
 def _test_ai_text(model, api_base, api_key):
     """测试 AI 翻译接口:发一句日文,看能否返回中文。返回 (ok, 说明)。"""
     import time as _t
@@ -3204,7 +3257,7 @@ def _style_preview_photo(style_id, w=54, h=30, font=''):
 
 
 # ---------------- 版本 ----------------
-APP_VERSION = 'V1.16.22'
+APP_VERSION = 'V1.16.36'
 
 # ---------------- 帮助窗口(程序内渲染,不依赖 .md 文件关联)----------------
 
@@ -3707,7 +3760,8 @@ def _show_settings(parent, book_dir=None):
     cur = _load_settings()
     dlg = tk.Toplevel(parent)
     dlg.title('设置 · 视觉模型 / API  ' + APP_VERSION)
-    dlg.geometry('760x680')
+    dlg.geometry('800x%d' % min(900, int(dlg.winfo_screenheight() * 0.86)))
+    dlg.minsize(720, 520)
     dlg.transient(parent)
     tk.Label(dlg, text='视觉模型 / API(识图后端 · OpenAI 兼容)', font=('Microsoft YaHei', 11, 'bold')).pack(anchor='w', padx=12, pady=(12, 2))
     tk.Label(dlg, text='这里控制 DSH 识图用的视觉模型(modlens),改完即替换当前在用的那一家的 API。',
@@ -3736,8 +3790,61 @@ def _show_settings(parent, book_dir=None):
             tk.Frame(dlg, height=4).pack(fill=tk.X)
         except Exception:
             pass
-    frm = tk.Frame(dlg)
-    frm.pack(fill=tk.X, padx=12)
+    # 内容区做成可滚动:设置项越来越多,固定高度会把下半截(嵌字擦除/缓存/依赖)裁掉
+    _wrap = tk.Frame(dlg)
+    _wrap.pack(fill=tk.BOTH, expand=True)
+    _cv = tk.Canvas(_wrap, highlightthickness=0)
+    _sb = tk.Scrollbar(_wrap, orient='vertical', command=_cv.yview)
+    _cv.configure(yscrollcommand=_sb.set)
+    _sb.pack(side=tk.RIGHT, fill=tk.Y)
+    _cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    frm = tk.Frame(_cv)
+    _win = _cv.create_window((0, 0), window=frm, anchor='nw')
+
+    _last_region = [None]
+
+    def _sync_region(_e=None):
+        # 只算滚动范围;尺寸没变就不写,避免「写 scrollregion → 触发重绘 → 再算」的高频循环
+        try:
+            reg = (0, 0, frm.winfo_reqwidth(), frm.winfo_reqheight())
+            if _last_region[0] != reg:
+                _last_region[0] = reg
+                _cv.configure(scrollregion=reg)
+        except Exception:
+            pass
+
+    def _on_wheel(e):
+        try:
+            _cv.yview_scroll(-1 if getattr(e, 'delta', 0) > 0 else 1, 'units')
+            return 'break'
+        except Exception:
+            return None
+
+    def _bg(fn, done):
+        # 桥调用(HTTP)放后台线程,避免 Tk 主线程被网络阻塞 → 整个设置窗口假死
+        import threading
+
+        def _run():
+            try:
+                r = fn()
+            except Exception as exc:
+                r = ('__ERR__', str(exc))
+            try:
+                dlg.after(0, lambda: done(r))
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except Exception:
+            pass
+
+    # 不再监听 <Configure>:画布滚动时内嵌窗口会因「位置变化」也收到 Configure,
+    # 再回写 scrollregion 就形成「滚一格 → 重排 → 再滚」的自激循环(滚轮卡死的真凶)。
+    # 内容在构建完成后尺寸就固定,定时补算几次足够。
+    dlg.bind('<MouseWheel>', _on_wheel)
+    dlg.after(300, _sync_region)
+    dlg.after(1200, _sync_region)
 
     def add_row(label, value, show=None):
         fr = tk.Frame(frm)
@@ -3769,14 +3876,8 @@ def _show_settings(parent, book_dir=None):
     uf2.pack(fill=tk.X, pady=(2, 0))
     tk.Label(uf2, text='', width=10).pack(side=tk.LEFT)
     tk.Checkbutton(uf2, text='启动提示弹窗(双端共享,仅网页端显示)', variable=v_banner).pack(side=tk.LEFT)
-    v_bubble = tk.BooleanVar(value=bool(_ui.get('bubbleErase', True)))
-    v_sfx = tk.BooleanVar(value=bool(_ui.get('sfxErase', False)))
-    uf3 = tk.Frame(frm)
-    uf3.pack(fill=tk.X, pady=(2, 0))
-    tk.Label(uf3, text='嵌字擦除', width=10, anchor='w').pack(side=tk.LEFT)
-    tk.Checkbutton(uf3, text='气泡内正文擦除(推荐)', variable=v_bubble).pack(side=tk.LEFT)
-    tk.Checkbutton(uf3, text='拟声词也擦除原字(复杂背景会糊)', variable=v_sfx).pack(side=tk.LEFT, padx=(12, 0))
-
+    # 擦除相关(是否抹除原字 / 用不用 GPU / 覆盖不覆盖)已移到主界面「原文处理」,
+    # 这里不再重复设置,避免两处冲突。
     # 缓存 / 模型管理(走 DSH 桥,与网页端同一套接口)
     cf = tk.Frame(frm)
     cf.pack(fill=tk.X, pady=(6, 0))
@@ -3797,8 +3898,421 @@ def _show_settings(parent, book_dir=None):
         _cache_msg(('已清理缓存,释放 %s MB' % r.get('freedMB')) if ok else ('清理失败:' + str(r)),
                    '#2a7a2a' if ok else '#cc0000')
 
+    def do_models():
+        # 模型/缓存逐项删除:与网页端同一套接口(cache/info + cache/delete)
+        win = tk.Toplevel(dlg)
+        win.title('模型与缓存 — 勾选删除')
+        win.geometry('780x540')
+        win.transient(dlg)
+        tip = tk.Label(win, text='多选要删除的项(按住 Ctrl 点选),删除后需要重新下载才能再用',
+                       fg='#666', font=('Microsoft YaHei', 9), anchor='w')
+        tip.pack(fill=tk.X, padx=10, pady=(8, 2))
+        wrap = tk.Frame(win)
+        wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        sb = tk.Scrollbar(wrap)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        box = tk.Listbox(wrap, selectmode=tk.EXTENDED, font=('Consolas', 9),
+                         activestyle='none', yscrollcommand=sb.set)
+        box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.config(command=box.yview)
+        info = tk.Label(win, text='读取中…', fg='#666', anchor='w', font=('Microsoft YaHei', 9))
+        info.pack(fill=tk.X, padx=10, pady=(2, 0))
+        rows = []  # 与列表行一一对应的路径
+
+        def render(d):
+            box.delete(0, tk.END)
+            del rows[:]
+            for it in ((d or {}).get('items') or []):
+                box.insert(tk.END, '[全部] %s    %s MB' % (it.get('label') or it.get('key'), it.get('sizeMB')))
+                rows.append(it.get('dir'))
+                for ch in (it.get('children') or []):
+                    nm = ch.get('name') or os.path.basename(str(ch.get('path') or ''))
+                    box.insert(tk.END, '        └ %s    %s MB' % (nm, ch.get('sizeMB')))
+                    rows.append(ch.get('path'))
+            if not rows:
+                box.insert(tk.END, '(没有可删除的缓存或模型)')
+            info.config(text='共 %d 项,合计 %s MB' % (len(rows), (d or {}).get('totalMB', '?')), fg='#666')
+
+        def load():
+            d, err = _bridge_json('/manga-desk/cache/info', timeout=180)
+            def done():
+                if d is None:
+                    info.config(text='读取失败:' + str(err)[:60], fg='#cc0000')
+                else:
+                    render(d)
+            win.after(0, done)
+
+        def reload_async():
+            info.config(text='读取中…', fg='#666')
+            threading.Thread(target=load, daemon=True).start()
+
+        def size_of(idx):
+            try:
+                return float(box.get(idx).rsplit(' ', 2)[-2])
+            except Exception:
+                return 0.0
+
+        def do_del():
+            sel = list(box.curselection())
+            paths = [rows[i] for i in sel if i < len(rows)]
+            if not paths:
+                info.config(text='先选中要删除的项(按住 Ctrl 可多选)', fg='#cc7700')
+                return
+            total = sum(size_of(i) for i in sel)
+            preview = '\n'.join(paths[:6]) + ('\n…以及另外 %d 项' % (len(paths) - 6) if len(paths) > 6 else '')
+            if not messagebox.askyesno('确认删除',
+                                       '将删除 %d 项,约 %.1f MB:\n\n%s\n\n删掉后需要重新下载才能再用。'
+                                       % (len(paths), total, preview),
+                                       parent=win, default='no'):
+                return
+            info.config(text='删除中…', fg='#666')
+
+            def run():
+                d, err = _bridge_json('/manga-desk/cache/delete', {'paths': paths}, timeout=600)
+
+                def done():
+                    if d is None:
+                        info.config(text='删除失败:' + str(err)[:60], fg='#cc0000')
+                    else:
+                        info.config(text='已释放 %s MB' % d.get('freedMB'), fg='#2a7a2a')
+                        reload_async()
+                win.after(0, done)
+            threading.Thread(target=run, daemon=True).start()
+
+        btns = tk.Frame(win)
+        btns.pack(fill=tk.X, padx=10, pady=(4, 8))
+        tk.Button(btns, text='删除选中', command=do_del).pack(side=tk.LEFT)
+        tk.Button(btns, text='全选', command=lambda: (box.selection_set(0, tk.END))).pack(side=tk.LEFT, padx=6)
+        tk.Button(btns, text='清空选择', command=lambda: box.selection_clear(0, tk.END)).pack(side=tk.LEFT)
+        tk.Button(btns, text='刷新', command=reload_async).pack(side=tk.LEFT, padx=6)
+        tk.Button(btns, text='关闭', command=win.destroy).pack(side=tk.RIGHT)
+        reload_async()
+
+    tk.Button(cf, text='模型列表', command=do_models).pack(side=tk.LEFT, padx=(0, 6))
+    # 版本 / 一键装(与网页端同一套接口:update/check → update/download → plugin/install)
+    vf = tk.Frame(frm)
+    vf.pack(fill=tk.X, pady=(4, 0))
+    tk.Label(vf, text='版本', width=10, anchor='w').pack(side=tk.LEFT)
+    ver_msg = tk.Label(vf, text='', fg='#666', font=('Microsoft YaHei', 8), anchor='w')
+
+    def do_versions():
+        win = tk.Toplevel(dlg)
+        win.title('插件版本 — 下载 / 一键装')
+        win.geometry('820x560')
+        win.transient(dlg)
+        tip = tk.Label(win, text='选中一个版本后点「下载」或「一键装」;一键装会直接替换当前插件(切页面不中断)',
+                       fg='#666', font=('Microsoft YaHei', 9), anchor='w')
+        tip.pack(fill=tk.X, padx=10, pady=(8, 2))
+        wrap = tk.Frame(win)
+        wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        sb = tk.Scrollbar(wrap)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        box = tk.Listbox(wrap, selectmode=tk.BROWSE, font=('Consolas', 9),
+                         activestyle='none', yscrollcommand=sb.set)
+        box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.config(command=box.yview)
+        info = tk.Label(win, text='点「检查更新」读取版本列表', fg='#666', anchor='w',
+                        font=('Microsoft YaHei', 9), wraplength=780, justify='left')
+        info.pack(fill=tk.X, padx=10, pady=(2, 0))
+        releases = []
+        cur = {}
+
+        def render(d):
+            box.delete(0, tk.END)
+            del releases[:]
+            cur.clear()
+            cur.update({'current': d.get('current') or ''})
+            for r in (d.get('releases') or []):
+                a = r.get('asset') or {}
+                size = ''
+                try:
+                    size = '%.0f KB' % (float(a.get('size') or 0) / 1024)
+                except Exception:
+                    pass
+                mark = '  ←当前' if str(r.get('version')) == str(d.get('current')) else ''
+                box.insert(tk.END, 'v%-9s %s  %-10s %s%s' % (
+                    r.get('version'), '测试' if r.get('prerelease') else '稳定',
+                    str(r.get('publishedAt') or '')[:10], size, mark))
+                releases.append(r)
+            if not releases:
+                box.insert(tk.END, '(没读到版本列表,检查网络后重试)')
+            info.config(text='当前版本 %s · 最新稳定 %s · 最新测试 %s · %s' % (
+                d.get('current') or '?',
+                ((d.get('stable') or {}).get('version') or '无'),
+                ((d.get('latest') or {}).get('version') or '无'),
+                '有更新可用' if d.get('status') == 'update' else '已是最新'),
+                fg='#666')
+
+        def check(force=False):
+            info.config(text='正在检查…', fg='#666')
+            url = '/manga-desk/update/check' + ('?force=1' if force else '')
+            def run():
+                d, err = _bridge_json(url, timeout=90)
+                def done():
+                    if d is None:
+                        info.config(text='检查失败:' + str(err)[:80], fg='#cc0000')
+                    elif not d.get('ok'):
+                        info.config(text='检查失败:' + str(d.get('error'))[:80], fg='#cc0000')
+                    else:
+                        render(d)
+                win.after(0, done)
+            threading.Thread(target=run, daemon=True).start()
+
+        def _pick():
+            i = box.curselection()
+            if not i or i[0] >= len(releases):
+                info.config(text='先在列表里选中一个版本', fg='#cc7700')
+                return None
+            rel = releases[i[0]]
+            a = rel.get('asset') or {}
+            if not a.get('url') or not a.get('name'):
+                info.config(text='这个版本没有安装包附件', fg='#cc0000')
+                return None
+            return rel, a
+
+        def do_download():
+            got = _pick()
+            if not got:
+                return
+            rel, a = got
+            info.config(text='下载中…(直连 + 镜像同时试,最长 40 秒)', fg='#666')
+            def run():
+                d, err = _bridge_json('/manga-desk/update/download',
+                                      {'url': a['url'], 'name': a['name']}, timeout=600)
+                def done():
+                    if d is None:
+                        info.config(text='下载失败:' + str(err)[:80], fg='#cc0000')
+                    elif not d.get('ok'):
+                        info.config(text='下载失败:' + str(d.get('error'))[:80], fg='#cc0000')
+                    else:
+                        info.config(text='已下载到 %s (%.1f MB)%s' % (
+                            d.get('file'), float(d.get('size') or 0) / 1048576,
+                            ' [用的是缓存]' if d.get('cached') else ''), fg='#2a7a2a')
+                win.after(0, done)
+            threading.Thread(target=run, daemon=True).start()
+
+        def do_install():
+            got = _pick()
+            if not got:
+                return
+            rel, a = got
+            ver = rel.get('version')
+            if not messagebox.askyesno('确认安装',
+                                       '把插件换成 v%s(%s)?\n\n装完网页端刷新一下就能用;\n'
+                                       '如果面板要求重启 DSH,照它说的做。' % (ver, '测试版' if rel.get('prerelease') else '稳定版'),
+                                       parent=win, default='no'):
+                return
+            info.config(text='准备下载…', fg='#666')
+            def run_dl():
+                d, err = _bridge_json('/manga-desk/update/download',
+                                      {'url': a['url'], 'name': a['name']}, timeout=600)
+                win.after(0, lambda: after_dl(d, err))
+            threading.Thread(target=run_dl, daemon=True).start()
+
+        def after_dl(d, err):
+            if d is None or not d.get('ok'):
+                info.config(text='下载失败:' + str((d or {}).get('error') or err)[:80], fg='#cc0000')
+                return
+            f = d.get('file')
+            info.config(text='安装中…(切走这个窗口也不会中断)', fg='#666')
+            def run_in():
+                d2, err2 = _bridge_json('/manga-desk/plugin/install', {'file': f}, timeout=90)
+                win.after(0, lambda: after_in(d2, err2))
+            threading.Thread(target=run_in, daemon=True).start()
+
+        def after_in(d2, err2):
+            if d2 is None:
+                info.config(text='安装请求失败:' + str(err2)[:80], fg='#cc0000'); return
+            if not d2.get('ok'):
+                info.config(text='不能一键装:' + str(d2.get('error'))[:90], fg='#cc0000'); return
+            poll(0)
+
+        def poll(n):
+            def run():
+                d, err = _bridge_json('/manga-desk/plugin/install-status', timeout=40)
+                win.after(0, lambda: step(d, err, n))
+            threading.Thread(target=run, daemon=True).start()
+
+        def step(d, err, n):
+            st = (d or {}).get('state') or {}
+            log = str(st.get('log') or '')
+            last = log.splitlines()[-1] if log else '安装中…'
+            info.config(text=last[:110], fg='#666')
+            if st.get('status') in ('done', 'failed'):
+                ok = st.get('status') == 'done'
+                info.config(text=(('安装完成:%s' % (st.get('application') or '')) if ok else '安装失败')
+                            + (('  版本 %s' % st.get('version')) if st.get('version') else '')
+                            + ('  请刷新网页端面板' if ok else ''), fg='#2a7a2a' if ok else '#cc0000')
+                return
+            if n < 120:
+                win.after(1500, lambda: poll(n + 1))
+
+        btns = tk.Frame(win)
+        btns.pack(fill=tk.X, padx=10, pady=(4, 8))
+        tk.Button(btns, text='检查更新', command=lambda: check(True)).pack(side=tk.LEFT)
+        tk.Button(btns, text='下载所选', command=do_download).pack(side=tk.LEFT, padx=6)
+        tk.Button(btns, text='一键装所选', command=do_install).pack(side=tk.LEFT)
+        tk.Button(btns, text='关闭', command=win.destroy).pack(side=tk.RIGHT)
+        check(False)
+
+    tk.Button(vf, text='版本 / 一键装', command=do_versions).pack(side=tk.LEFT, padx=(0, 6))
+    ver_msg.pack(side=tk.LEFT, padx=8)
+
     tk.Button(cf, text='清理缓存', command=do_clear_cache).pack(side=tk.LEFT, padx=(0, 6))
     cache_msg.pack(side=tk.LEFT, padx=8)
+
+    # Python 环境 / 依赖(与网页端共用同一套桥接口:切环境、装依赖)
+    pyf = tk.Frame(frm)
+    pyf.pack(fill=tk.X, pady=(4, 0))
+    tk.Label(pyf, text='Python', width=10, anchor='w').pack(side=tk.LEFT)
+    py_msg = tk.Label(pyf, text='读取中…', fg='#666', font=('Microsoft YaHei', 8), anchor='w')
+
+    def _py_msg(t, color='#666'):
+        try:
+            py_msg.config(text=t, fg=color)
+        except Exception:
+            pass
+
+    def _env_list_raw():
+        # 纯数据函数:不碰界面(会被后台线程调用)
+        ok, d = _bridge_call('/manga-desk/env/list')
+        if not ok:
+            return None, str(d)
+        return list((d or {}).get('envs') or []), ''
+
+    def _refresh_py():
+        _py_msg('读取中…')
+
+        def _work():
+            envs, err = _env_list_raw()
+            if envs is None:
+                return ('E', err)
+            act = next((e for e in envs if e.get('active')), None)
+            st, serr = _bridge_json('/manga-desk/setup/status')
+            return ('D', act, st is not None, (st if st is not None else serr))
+
+        def _done(r):
+            if not r:
+                return
+            if r[0] == 'E':
+                _py_msg('读取失败:' + str(r[1])[:60], '#cc0000')
+                return
+            _, act, ok2, st = r
+            if not ok2:
+                _py_msg('当前 %s · 依赖检查失败:%s' % ((act or {}).get('version') or '?', str(st)[:40]), '#cc7700')
+                return
+            miss = None
+            if ok2 and isinstance(st, dict):
+                miss = st.get('missingCount')
+                if miss is None:
+                    deps = st.get('deps')
+                    if isinstance(deps, list):
+                        miss = sum(1 for d in deps if isinstance(d, dict) and d.get('ok') is False)
+                    elif isinstance(deps, dict):
+                        miss = sum(1 for v in deps.values() if isinstance(v, dict) and v.get('ok') is False)
+            if act:
+                ver = act.get('version') or '?'
+                if miss is None:
+                    _py_msg('当前 %s · 依赖状态读不到(重启 DSH 后再看)' % ver, '#cc7700')
+                else:
+                    _py_msg('当前 %s · 缺 %s 个依赖' % (ver, miss),
+                            '#2a7a2a' if int(miss) == 0 else '#cc7700')
+            else:
+                _py_msg('未找到 Python 环境', '#cc7700')
+
+        _bg(_work, _done)
+
+    def do_pick_env():
+        _py_msg('读取环境列表…')
+        _bg(_env_list_raw, _pick_env_ui)
+
+    def _pick_env_ui(res):
+        envs, err = (res or (None, '未知错误'))
+        if envs is None:
+            _py_msg('读取失败:' + str(err)[:60], '#cc0000')
+            return
+        if not envs:
+            _py_msg('没有可选环境', '#cc7700')
+            return
+        w = tk.Toplevel(dlg)
+        w.title('选择 Python 环境')
+        w.transient(dlg)
+        w.geometry('740x%d' % min(380, 80 + 32 * len(envs)))
+        tk.Label(w, text='依赖不通用:换环境后要在这个环境里重新装依赖。', fg='#666',
+                 font=('Microsoft YaHei', 8)).pack(anchor='w', padx=10, pady=(8, 4))
+        for e in envs:
+            row = tk.Frame(w)
+            row.pack(fill=tk.X, padx=10, pady=2)
+            tk.Label(row, text=('● 在用' if e.get('active') else '○'), width=6, anchor='w').pack(side=tk.LEFT)
+            tk.Label(row, text='%s · %s MB' % (e.get('version') or '?', e.get('sizeMB') or 0),
+                     width=16, anchor='w').pack(side=tk.LEFT)
+            tk.Label(row, text=(e.get('dir') or ''), anchor='w', fg='#555',
+                     font=('Microsoft YaHei', 8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            if not e.get('active'):
+                def _use(d=e.get('dir'), win=w):
+                    ok, r = _bridge_call('/manga-desk/env/use', {'dir': d})
+                    _py_msg(('已切换: ' + str((r or {}).get('envDir'))[:40]) if ok else ('切换失败:' + str(r)[:40]),
+                            '#2a7a2a' if ok else '#cc0000')
+                    try:
+                        win.destroy()
+                    except Exception:
+                        pass
+                    _refresh_py()
+                tk.Button(row, text='切换', command=_use).pack(side=tk.LEFT, padx=4)
+
+    def do_install_deps():
+        _py_msg('检查环境…')
+
+        def _start():
+            st, serr = _bridge_json('/manga-desk/setup/status')
+            if st is None:
+                return ('E', '读取环境失败:' + str(serr)[:50])
+            py = (st or {}).get('python') or {}
+            if not py.get('ok'):
+                return ('E', '没找到可用的 Python,先点「切换环境」或在网页端设置里选一个')
+            ok2, r = _bridge_call('/manga-desk/setup/install', {'tier': 'base'}, timeout=30)
+            jid = (r or {}).get('jobId') if ok2 else None
+            if not jid:
+                return ('E', '启动安装失败:' + str(r)[:60])
+            return ('J', jid)
+
+        def _started(res):
+            if not res:
+                return
+            if res[0] == 'E':
+                _py_msg(res[1], '#cc0000')
+                return
+            jid = res[1]
+            _py_msg('安装中…(可能几分钟;日志在 ~/.manga-workflow)')
+
+            def _ask(n=0):
+                if n > 900:
+                    return
+                _bg(lambda: _bridge_call('/manga-desk/job?id=' + str(jid)), lambda r: _tick(r, n))
+
+            def _tick(r, n):
+                okj, j = (r if isinstance(r, tuple) else (False, r))
+                if okj and isinstance(j, dict) and j.get('status') != 'running':
+                    code = j.get('code')
+                    _py_msg('安装结束(exit=%s),点「刷新」看依赖是否齐全' % code,
+                            '#2a7a2a' if code == 0 else '#cc0000')
+                    return
+                try:
+                    dlg.after(2000, lambda: _ask(n + 1))
+                except Exception:
+                    pass
+
+            try:
+                dlg.after(2000, lambda: _ask(0))
+            except Exception:
+                pass
+
+        _bg(_start, _started)
+
+    tk.Button(pyf, text='切换环境', command=do_pick_env).pack(side=tk.LEFT, padx=(0, 6))
+    tk.Button(pyf, text='装基础依赖', command=do_install_deps).pack(side=tk.LEFT, padx=(0, 6))
+    py_msg.pack(side=tk.LEFT, padx=8)
+    dlg.after(200, _refresh_py)
 
     out = tk.Label(dlg, text='', fg='#333', font=('Microsoft YaHei', 9), wraplength=600, justify='left', anchor='w')
     out.pack(fill=tk.X, padx=12, pady=(8, 0))
@@ -3837,8 +4351,7 @@ def _show_settings(parent, book_dir=None):
                 'rememberPathDesktop': bool(v_remember.get()),
                 'sidebarEnabled': bool(v_sidebar.get()),
                 'bannerEnabled': bool(v_banner.get()),
-                'bubbleErase': bool(v_bubble.get()),
-                'sfxErase': bool(v_sfx.get()),
+                # 擦除三项(是否抹除/GPU/覆盖)改由工作区「原文处理」+「记忆使用」控制
             })
             _save_cost_cfg({'priceIn': e_pin.get().strip(), 'priceOut': e_pout.get().strip()})
             _save_ocr_cfg({

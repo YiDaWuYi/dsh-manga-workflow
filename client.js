@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.22';
+  const APP_VERSION = 'V1.16.36';
 
     const React = require('react');
     const h = React.createElement;
@@ -1107,7 +1107,7 @@ window.__ModuleLoader__.load({
       const delModels = async () => {
         const paths = Object.keys(pick).filter((k) => pick[k]);
         if (!paths.length) { setMsg('请先勾选要删除的模型或版本'); return; }
-        if (!window.confirm(`确定删除选中的 ${paths.length} 项?下次使用会自动重新下载(可能很慢/需要网络)。`)) return;
+        if (!(await askConfirm({ title: '删除缓存/模型', body: `将删除选中的 ${paths.length} 项:\n` + paths.join('\n') + '\n\n删除后下次使用会自动重新下载(可能很慢、需要网络)。', okText: '删除' }))) return;
         setBusy(true);
         try {
           const r = await api('/cache/delete', { paths });
@@ -1180,7 +1180,7 @@ window.__ModuleLoader__.load({
         setBusy(false);
       };
       const delEnv = async (dir) => {
-        if (!window.confirm('确定删除这个环境?\n' + dir + '\n里面的依赖会一起删除,下次要重新装。')) return;
+        if (!(await askConfirm({ title: '删除 Python 环境', body: dir + '\n\n里面的依赖会一起删除,下次要重新装(PyTorch 之类可能几个 GB、重下很慢)。', okText: '删除' }))) return;
         setBusy(true);
         try {
           const r = await api('/env/delete', { dir });
@@ -1209,23 +1209,44 @@ window.__ModuleLoader__.load({
 
     // 版本更新:读 GitHub Releases 的 prerelease 标记,区分稳定版/测试版,可下载指定版本
     // 一键安装的进度放在模块作用域:切到别的页面(组件卸载)时轮询不会停,回来还能接上
-    const _instWin = { state: null, busy: false, listeners: new Set() }
+    const _instWin = { state: null, busy: false, listeners: new Set(), startedAt: 0 }
     const _instSet = (next) => {
+      if (next && next.done && !next.finishedAt) next.finishedAt = Date.now()
       _instWin.state = next
       _instWin.listeners.forEach((f) => { try { f(next) } catch (e) { /* 忽略单个订阅者的异常 */ } })
+    }
+    // 统一的进度文本:只要开始过就显示秒数(done 后显示总耗时),不再出现「一直是 0」
+    function _instText(inst, now) {
+      const base = String((inst && inst.log) || '')
+      const started = (inst && inst.startedAt) || _instWin.startedAt || 0
+      if (!started) return base
+      const sec = Math.max(0, Math.round((now - started) / 1000))
+      if (inst && inst.done) return base + '\n(共 ' + sec + ' 秒)'
+      return base + '\n(已等待 ' + sec + ' 秒;可以切页面,回来接着看)'
+    }
+    // 关闭/清空进度条(不再常驻)
+    function _instClose() {
+      _instWin.state = null
+      _instWin.busy = false
+      _instWin.startedAt = 0
+      _instSet(null)
     }
     async function _instRun(tag, asset) {
       if (_instWin.busy) return
       if (!asset) { _instSet({ log: '这个版本没有可下载的安装包', done: true }); return }
       const mb = Math.round((asset.size || 0) / 1048576 * 10) / 10
-      const go = window.confirm('要一键安装 ' + tag + ' 吗?\n\n'
-        + '1) 先下载安装包到工作区 dist\\(' + mb + ' MB)\n'
-        + '2) 然后替换当前插件(面板可能刷新或短暂断开)\n'
-        + '3) 装完若提示「需要重启」,请关掉 DSH 再打开\n\n'
-        + '确定继续?点「取消」则什么也不做。')
+      const go = await askConfirm({
+        title: '一键安装 ' + tag,
+        body: '1) 先下载安装包到工作区 dist\\(' + mb + ' MB)\n'
+          + '2) 然后替换当前插件(面板会刷新或短暂断开,属正常)\n'
+          + '3) 装完若提示「需要重启」,请关掉 DSH 再打开\n\n'
+          + '点「取消」则什么也不做。',
+        okText: '开始安装',
+      })
       if (!go) return
       _instWin.busy = true
-      _instSet({ log: '下载中…', busy: true, startedAt: Date.now() })
+      _instWin.startedAt = Date.now()
+      _instSet({ log: '正在连接服务器…(直连 + 2 个镜像同时试,谁快用谁;最长 40 秒)', busy: true, startedAt: _instWin.startedAt })
       try {
         const out = await api('/update/download', { url: asset.url, name: asset.name })
         if (!out || !out.ok) throw new Error((out && out.error) || '下载失败')
@@ -1240,7 +1261,58 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function UpdatePanel() {
+    function EraseBar({ cfg, onSave }) {
+    const cm = (cfg && cfg.coverMem) || {};
+    const gm = (cfg && cfg.gpuMem) || {};
+    const remember = !(cfg && cfg.rememberErase === false);
+    const put = (patch) => { try { onSave(patch); } catch (e) { /* 忽略 */ } };
+    const row = (kind, label) => {
+      const cur = cm[kind] || (kind === 'plain' ? 'overlay' : 'cover');
+      const g = !!gm[kind];
+      const opt = (v, t) => h('button', {
+        type: 'button',
+        style: cur === v ? S.btnOn : S.btn,
+        title: v === 'erase' ? '先擦掉原文再写中文(复杂背景可能留痕)'
+          : (v === 'overlay' ? '中文直接压在原文上' : '用色块盖住原文'),
+        onClick: () => {
+          const next = { ...cm, [kind]: v };
+          put({ coverMem: next });
+        },
+      }, t);
+      return h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' } },
+        h('span', { style: { ...S.muted, width: '52px', fontSize: '11px' } }, label),
+        opt('overlay', '直盖'), opt('erase', '抹除'), opt('cover', '覆盖'),
+        h('button', {
+          type: 'button',
+          style: g ? S.btnOn : S.btn,
+          disabled: cur !== 'erase',
+          title: cur !== 'erase' ? '只有「抹除」时才能用 GPU' : '抹除时用 GPU(LaMa)去字,慢但干净',
+          onClick: () => {
+            const next = { ...gm, [kind]: !g };
+            put({ gpuMem: next });
+          },
+        }, 'GPU'),
+      );
+    };
+    return h('div', { style: { ...S.box, padding: '6px 8px', marginBottom: '6px' } },
+      h('div', { style: { ...S.muted, fontSize: '11px', marginBottom: '2px' } },
+        '原文处理(嵌字时生效;桌面端与网页端共用这一份记忆)'),
+      row('body', '正文'),
+      row('plain', '拟声词'),
+      h('div', { style: { marginTop: '4px' } },
+        h('button', {
+          type: 'button',
+          style: remember ? S.btnOn : S.btn,
+          title: '勾选后:切换文字类型再切回来,保留该类型上次的选择',
+          onClick: () => put({ rememberErase: !remember }),
+        }, remember ? '记忆使用:开' : '记忆使用:关'),
+        h('span', { style: { ...S.muted, fontSize: '11px', marginLeft: '8px' } },
+          '关掉则每次切回都恢复默认(正文=覆盖,拟声=直盖)'),
+      ),
+    );
+  }
+
+  function UpdatePanel() {
       const [d, setD] = React.useState(null);
       const [msg, setMsg] = React.useState('');
       const [busy, setBusy] = React.useState(false);
@@ -1265,6 +1337,10 @@ window.__ModuleLoader__.load({
         const onState = (s) => setInst(s);
         _instWin.listeners.add(onState);
         setInst(_instWin.state);
+        // 上次装完的日志超过 2 分钟就不再显示,避免面板里常驻一条旧结果
+        if (_instWin.state && _instWin.state.done && (Date.now() - (_instWin.state.finishedAt || 0) > 120000)) {
+          _instClose();
+        }
         loadPk();
         (async () => {
           if (_instWin.state && !_instWin.state.done) return;
@@ -1298,15 +1374,27 @@ window.__ModuleLoader__.load({
         }, 1500);
         return () => { clearInterval(idTick); clearInterval(idPoll); };
       }, [inst && inst.busy, inst && inst.done]);
+      // 装完/下载完的日志不再常驻:20 秒后自动收起(想留着就点「关闭」前先截图)
+      React.useEffect(() => {
+        if (!inst || !inst.done) return undefined;
+        const t = setTimeout(() => { _instClose(); }, 20000);
+        return () => clearTimeout(t);
+      }, [inst && inst.done, inst && inst.finishedAt]);
       const download = async (r) => {
         if (!r.asset) { setMsg('这个版本没有可下载的安装包'); return; }
         const kb = Math.round((r.asset.size || 0) / 1024);
-        if (!window.confirm('下载 ' + r.tag + ' 的安装包?\n' + r.asset.name + '(' + kb + ' KB)\n\n下载后需要到插件管理里「移除 → 安装」,不会自动安装。')) return;
+        if (!(await askConfirm({ title: '下载 ' + r.tag + ' 安装包', body: r.asset.name + '(' + kb + ' KB)\n\n只下载,不会自动安装;装的时候去插件管理「移除 → 安装」。', okText: '下载' }))) return;
         setBusy(true);
+        _instWin.startedAt = Date.now();
+        _instSet({ log: '正在连接服务器…(直连 + 2 个镜像同时试;最长 40 秒)', busy: true, startedAt: _instWin.startedAt });
         try {
           const out = await api('/update/download', { url: r.asset.url, name: r.asset.name });
+          _instSet({ log: '已下载: ' + out.file + '(' + Math.round(out.size / 1024) + ' KB)\n去插件管理「移除 → 安装」', done: true, startedAt: _instWin.startedAt });
           setMsg('已下载:' + out.file + '(' + Math.round(out.size / 1024) + ' KB) → 去插件管理「移除 → 安装」');
-        } catch (e) { setMsg('下载失败:' + String(e.message || e)); }
+        } catch (e) {
+          _instSet({ log: '下载失败: ' + String(e.message || e), done: true, startedAt: _instWin.startedAt });
+          setMsg('下载失败:' + String(e.message || e));
+        }
         setBusy(false);
       };
       const cur = (d && d.current) || '';
@@ -1362,10 +1450,13 @@ window.__ModuleLoader__.load({
                 onClick: async () => {
                   const keep = (pk.items || []).filter((x) => x.current).map((x) => x.name);
                   const del = (pk.items || []).filter((x) => !x.current);
-                  const go = window.confirm('要清理 ' + del.length + ' 个旧安装包吗?\n\n'
-                    + del.map((x) => '· ' + x.name + ' (' + x.mb + ' MB)').join('\n')
-                    + '\n\n会保留当前版本的包' + (keep.length ? '(' + keep[0] + ')' : '')
-                    + ',删掉后想再装旧版本需要重新下载。\n点「取消」则不动。');
+                  const go = await askConfirm({
+                    title: '清理 ' + del.length + ' 个旧安装包',
+                    body: del.map((x) => '· ' + x.name + ' (' + x.mb + ' MB)').join('\n')
+                      + '\n\n会保留当前版本的包' + (keep.length ? '(' + keep[0] + ')' : '')
+                      + ',删掉后想再装旧版本需要重新下载。',
+                    okText: '清理',
+                  });
                   if (!go) return;
                   try {
                     const r = await api('/plugin/clean-pkgs', { keepCurrent: true });
@@ -1379,7 +1470,15 @@ window.__ModuleLoader__.load({
           h('div', { style: { ...S.row, marginTop: '6px' } },
             h('button', { type: 'button', style: { ...S.btn, fontSize: '11px', padding: '3px 10px' }, disabled: busy, onClick: () => check(true) }, busy ? '检查中…' : '检查更新'),
           ),
-          inst ? h('pre', { style: { fontSize: '10px', lineHeight: 1.45, margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: inst.done ? (inst.app === 'failed' ? '#ff8080' : '#7bd88f') : '#bbb', background: '#1e1e20', border: '1px solid #333', borderRadius: '4px', padding: '6px', maxHeight: '120px', overflowY: 'auto' } }, (inst.log || '') + ((inst.busy && !inst.done) ? ('\n(已等待 ' + Math.max(0, Math.round((now - (inst.startedAt || now)) / 1000)) + ' 秒;可以切页面,回来接着看)') : '')) : null,
+          inst ? h('div', { style: { position: 'relative', marginTop: '6px' } },
+            h('pre', { style: { fontSize: '10px', lineHeight: '1.45', margin: '0', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: inst.done ? (inst.app === 'failed' ? '#ff8080' : '#7bd88f') : '#bbb', background: '#1e1e20', border: '1px solid #333', borderRadius: '4px', padding: '6px', paddingRight: '54px', maxHeight: '120px', overflowY: 'auto' } }, _instText(inst, now)),
+            h('button', {
+              type: 'button',
+              style: { position: 'absolute', top: '4px', right: '4px', fontSize: '10px', padding: '1px 6px', ...S.btn },
+              title: '关闭这条进度',
+              onClick: () => _instClose(),
+            }, '关闭'),
+          ) : null,
           msg ? h('div', { style: { fontSize: '11px', marginTop: '4px', wordBreak: 'break-all', color: msg.indexOf('已下载') === 0 ? '#7bd88f' : '#ff8080' } }, msg) : null,
         ) : null,
       );
@@ -1894,26 +1993,9 @@ h('div', { style: S.row },
             h('span', { style: { ...S.muted, fontSize: '11px' } }, '仅网页端,与桌面端各自独立'),
           ),
           h('div', { style: S.row },
-            h('span', { style: label }, '气泡内正文擦除'),
-            h('button', {
-              type: 'button',
-              style: uiCfg && uiCfg.bubbleErase !== false ? S.btnOn : S.btn,
-              disabled: !uiCfg,
-              onClick: () => toggleUi('bubbleErase'),
-              title: '白气泡内正文用气泡底色平涂原日文(推荐开启)',
-            }, uiCfg ? (uiCfg.bubbleErase !== false ? '已开启(点击关闭)' : '已关闭(点击开启)') : '读取中…'),
-            h('span', { style: { ...S.muted, fontSize: '11px' } }, '默认开;关掉则正文只剩直盖/普通inpaint'),
-          ),
-          h('div', { style: S.row },
-            h('span', { style: label }, '拟声词也擦除'),
-            h('button', {
-              type: 'button',
-              style: uiCfg && uiCfg.sfxErase === true ? S.btnOn : S.btn,
-              disabled: !uiCfg,
-              onClick: () => toggleUi('sfxErase'),
-              title: '拟声词先擦原字再写中文;复杂背景(网点/线条)会留下涂抹痕',
-            }, uiCfg ? (uiCfg.sfxErase === true ? '已开启(点击关闭)' : '已关闭(点击开启)') : '读取中…'),
-            h('span', { style: { ...S.muted, fontSize: '11px' } }, '默认关;复杂背景建议保持关闭'),
+            h('span', { style: label }, '擦除 / GPU / 覆盖'),
+            h('span', { style: { ...S.muted, fontSize: '11px' } },
+              '已移到工作区「原文处理」:按正文/拟声分别选 直盖 / 抹除 / 覆盖,抹除时可勾 GPU,并可开「记忆使用」'),
           ),
           uiCfg && uiCfg.file
             ? h('div', { style: { ...S.muted, marginTop: '6px', fontSize: '11px' } }, `共享配置:${uiCfg.file}`)
@@ -3435,6 +3517,7 @@ h('div', { style: S.row },
             }, '失败报告'),
             h('button', { type: 'button', style: S.btn, disabled: loading, title: '校对(按右侧「范围」:此页或整本)', onClick: () => run('proofread') }, '校对'),
             SEP(),
+            h(EraseBar, { cfg: uiCfg, onSave: saveUi }),
             h('button', { type: 'button', style: S.btn, disabled: loading, title: '嵌字(按右侧「范围」:此页或整本)', onClick: () => run('embed') }, '嵌字'),
             h('button', {
               type: 'button',
@@ -3864,7 +3947,76 @@ h('div', { style: S.row },
         return this.props.children;
       }
     }
-    function SafePanel() { return h(PanelErrorBoundary, null, h(HelpGate, null, h(Workbench))); }
+    /* ---------- 统一的二次确认(替代 window.confirm) ---------- */
+    // 目的:删除/下载/安装这类不可逆或要花时间的动作,必须让用户看清「动的是哪个路径、多大、后果是什么」,
+    // 并且默认焦点落在「取消」上(回车/误触不会执行)。
+    const _confirmQ = [];
+    const _confirmSubs = new Set();
+    function _confirmNotify() { _confirmSubs.forEach((f) => { try { f([..._confirmQ]); } catch (e) { /* ignore */ } }); }
+    function askConfirm(opts) {
+      const o = opts || {};
+      return new Promise((resolve) => {
+        _confirmQ.push({
+          id: Math.random().toString(36).slice(2) + Date.now(),
+          title: o.title || '请确认',
+          body: o.body || '',
+          okText: o.okText || '确定',
+          cancelText: o.cancelText || '取消',
+          resolve,
+        });
+        _confirmNotify();
+      });
+    }
+    function _confirmDone(id, ok) {
+      const i = _confirmQ.findIndex((x) => x.id === id);
+      if (i >= 0) { const it = _confirmQ.splice(i, 1)[0]; try { it.resolve(!!ok); } catch (e) { /* ignore */ } }
+      _confirmNotify();
+    }
+    function ConfirmHost() {
+      const [q, setQ] = React.useState([..._confirmQ]);
+      React.useEffect(() => {
+        _confirmSubs.add(setQ);
+        setQ([..._confirmQ]);
+        return () => { _confirmSubs.delete(setQ); };
+      }, []);
+      const it = q[0];
+      if (!it) return null;
+      return h('div', {
+        style: {
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999,
+        },
+      },
+        h('div', {
+          style: {
+            width: 'min(560px, 92vw)', background: '#1b1b1b', color: '#eee',
+            border: '1px solid rgba(255,190,0,0.5)', borderRadius: '10px',
+            padding: '16px 18px', boxShadow: '0 12px 40px rgba(0,0,0,0.5)',
+          },
+        },
+          h('div', { style: { fontWeight: 600, marginBottom: '10px', fontSize: '14px' } }, it.title),
+          h('pre', {
+            style: {
+              whiteSpace: 'pre-wrap', fontSize: '12px', lineHeight: '1.6',
+              margin: '0 0 14px', maxHeight: '46vh', overflow: 'auto',
+              background: 'rgba(255,255,255,0.05)', padding: '10px', borderRadius: '6px',
+            },
+          }, it.body),
+          h('div', { style: { display: 'flex', gap: '10px', justifyContent: 'flex-end' } },
+            h('button', {
+              type: 'button', style: { ...S.btn, minWidth: '88px' }, autoFocus: true,
+              onClick: () => _confirmDone(it.id, false),
+            }, it.cancelText),
+            h('button', {
+              type: 'button', style: { ...S.btnOn, minWidth: '88px' },
+              onClick: () => _confirmDone(it.id, true),
+            }, it.okText),
+          ),
+        ),
+      );
+    }
+
+    function SafePanel() { return h(PanelErrorBoundary, null, h(HelpGate, null, h(Workbench)), h(ConfirmHost)); }
 
     const ICON_STYLE = { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%', fontSize: '15px', lineHeight: 1 };
     function PanelIcon() { return h('span', { style: ICON_STYLE, 'aria-hidden': true }, '🎨'); }

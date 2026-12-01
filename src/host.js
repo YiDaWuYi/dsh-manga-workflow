@@ -1119,7 +1119,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
   let _bridge = null
 
   function startDshBridge() {
-    if (!llmReady() || _bridge) return _bridge
+    if (_bridge) return _bridge
     const token = randomBytes(16).toString('hex')
     const server = createServer((req, res) => {
       const send = (code, obj) => {
@@ -1146,6 +1146,16 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         })
         return
       }
+      // 面板接口代理:桌面端设置页复用网页端同一套 /manga-desk/* 路由
+      if (req.url && req.url.startsWith('/manga-desk/')) {
+        try {
+          const u = new URL(req.url, 'http://localhost')
+          Promise.resolve(handle(req, res, u)).catch((e) => send(500, { error: String((e && e.message) || e) }))
+        } catch (e) {
+          send(400, { error: String((e && e.message) || e) })
+        }
+        return
+      }
       if (req.method === 'POST' && req.url && req.url.startsWith('/translate-dsh')) {
         let raw = ''
         req.on('data', (d) => { raw += d })
@@ -1153,6 +1163,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
           let body = {}
           try { body = JSON.parse(raw || '{}') } catch {}
           const dir = body.folder
+          if (!llmReady()) return send(503, { error: 'DSH 的 LLM 未就绪,不能翻译' })
           if (!dir || !existsSync(dir)) return send(400, { error: '文件夹不存在' })
           try {
             const n = await dshTranslateFolder(dir, body.page || null, () => {}, body.overwrite !== false)
@@ -1188,8 +1199,8 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
   function eraseEnv() {
     const ui = readUiSettings()
     return {
-      MANGA_BUBBLE_ERASE: ui.bubbleErase === false ? '0' : '1',
-      MANGA_SFX_ERASE: ui.sfxErase === true ? '1' : '0',
+      MANGA_BUBBLE_ERASE: ((ui.coverMem && ui.coverMem.body) || (ui.bubbleErase === false ? 'overlay' : 'cover')) === 'erase' ? '1' : '0',
+      MANGA_SFX_ERASE: ((ui.coverMem && ui.coverMem.plain) || (ui.sfxErase === true ? 'erase' : 'overlay')) === 'erase' ? '1' : '0',
     }
   }
 
@@ -1865,6 +1876,16 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       if (!file) return json(res, 400, { ok: false, error: '缺少 file(安装包路径)' })
       if (!/\.tgz$/i.test(file)) return json(res, 400, { ok: false, error: '只支持 .tgz 安装包' })
       if (!existsSync(file)) return json(res, 400, { ok: false, error: '文件不存在: ' + file })
+      // 体检:只允许装「工作区 dist」或「~/.manga-workflow」下的包,避免把任意路径的 tgz 塞进来
+      {
+        const absFile = path.resolve(file).toLowerCase()
+        const ws = String(readUiSettings().workspaceDir || '').trim() || os.homedir()
+        const allow = [path.join(ws, 'dist'), path.join(os.homedir(), '.manga-workflow')]
+          .map((d) => path.resolve(d).toLowerCase() + path.sep)
+        if (!allow.some((d) => absFile.startsWith(d))) {
+          return json(res, 400, { ok: false, error: '安装包必须放在工作区 dist 目录里: ' + file })
+        }
+      }
       const pm = typeof getPluginManager === 'function' ? getPluginManager() : null
       if (!pm || typeof pm.installBundle !== 'function') {
         return json(res, 200, {
@@ -1876,7 +1897,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       const st = {
         id: 'install-' + Date.now(),
         file,
-        sizeMB: Math.round((statSync(file).size || 0) / 1048576 * 10) / 10,
+        sizeMB: (() => { try { return Math.round((statSync(file).size || 0) / 1048576 * 10) / 10 } catch (e) { return 0 } })(),
         started: new Date().toISOString(),
         status: 'running',
         application: null,
@@ -2028,6 +2049,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       const envRoot = envDir ? path.parse(envDir).root : ''
       const suggestEnvDir = pyMM ? path.join(envRoot || 'E:\\', 'dsh-manga-env' + pyMM[2]) : ''
       return json(res, 200, {
+        ok: true,
         python: py,
         pythonNote: pythonNoteFor(py),
         scripts: { dir: scriptsDir, source: _rt0.scripts.source, missing },
