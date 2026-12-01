@@ -182,7 +182,8 @@ function _readMangaWorkspace() {
     let _llm = null
   try { _llm = ctx.get('llm') || null } catch (e) { _llm = null }
   const desk = createMangaDesk({
-    llm: _llm, pythonPath, scriptsDir, toolScriptsDir: path.join(PLUGIN_DIR, 'scripts'), runtimeEnv, config, getDirectoryPicker: () => ctx.get('directoryPicker') })
+    llm: _llm, pythonPath, scriptsDir, toolScriptsDir: path.join(PLUGIN_DIR, 'scripts'), runtimeEnv, config, getDirectoryPicker: () => ctx.get('directoryPicker'),
+    getPluginManager: () => { try { return ctx.get('pluginManager') || null } catch (e) { return null } } })
     ctx.effect(() => ctx.webServer.register({
       kind: 'prefix',
       path: '/manga-desk',

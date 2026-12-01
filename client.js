@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.16';
+  const APP_VERSION = 'V1.16.21';
 
     const React = require('react');
     const h = React.createElement;
@@ -1208,11 +1208,60 @@ window.__ModuleLoader__.load({
     }
 
     // 版本更新:读 GitHub Releases 的 prerelease 标记,区分稳定版/测试版,可下载指定版本
+    // 一键安装的进度放在模块作用域:切到别的页面(组件卸载)时轮询不会停,回来还能接上
+    const _instWin = { state: null, busy: false, listeners: new Set() }
+    const _instSet = (next) => {
+      _instWin.state = next
+      _instWin.listeners.forEach((f) => { try { f(next) } catch (e) { /* 忽略单个订阅者的异常 */ } })
+    }
+    async function _instRun(tag, asset) {
+      if (_instWin.busy) return
+      if (!asset) { _instSet({ log: '这个版本没有可下载的安装包', done: true }); return }
+      const mb = Math.round((asset.size || 0) / 1048576 * 10) / 10
+      const go = window.confirm('要一键安装 ' + tag + ' 吗?\n\n'
+        + '1) 先下载安装包到工作区 dist\\(' + mb + ' MB)\n'
+        + '2) 然后替换当前插件(面板可能刷新或短暂断开)\n'
+        + '3) 装完若提示「需要重启」,请关掉 DSH 再打开\n\n'
+        + '确定继续?点「取消」则什么也不做。')
+      if (!go) return
+      _instWin.busy = true
+      const t0 = Date.now()
+      const tick = (log) => _instSet({ log: log + '\n(已等待 ' + Math.round((Date.now() - t0) / 1000) + ' 秒;可以切页面,回来会继续)', busy: true })
+      try {
+        tick('下载中…')
+        const out = await api('/update/download', { url: asset.url, name: asset.name })
+        if (!out || !out.ok) throw new Error((out && out.error) || '下载失败')
+        tick('已下载 ' + (Math.round((out.size || 0) / 1048576 * 10) / 10) + ' MB,开始安装…')
+        const start = await api('/plugin/install', { file: out.file })
+        if (!start || !start.ok) throw new Error((start && start.error) || '安装未能开始')
+        let fin = null
+        for (let i = 0; i < 240; i++) {
+          await new Promise((z) => setTimeout(z, 1000))
+          let s = null
+          try { s = await api('/plugin/install-status') } catch (e) { s = null }
+          const st = s && s.state
+          if (st) {
+            if (st.status && st.status !== 'running') { fin = st; break }
+            tick(st.log || '安装中…')
+          } else {
+            tick('插件正在重载,页面稍后刷新即可')
+          }
+        }
+        if (fin) _instSet({ log: fin.log || '完成', done: true, app: fin.application, version: fin.version })
+        else _instSet({ log: '等待超时,请刷新面板确认当前版本', done: true })
+      } catch (e) {
+        _instSet({ log: '失败: ' + String((e && e.message) || e), done: true })
+      }
+      _instWin.busy = false
+    }
+
     function UpdatePanel() {
       const [d, setD] = React.useState(null);
       const [msg, setMsg] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const [open, setOpen] = React.useState(false);
+      const [inst, setInst] = React.useState(_instWin.state);
+      const [pk, setPk] = React.useState(null);
       const check = async (force) => {
         setBusy(true);
         try {
@@ -1223,6 +1272,29 @@ window.__ModuleLoader__.load({
         setBusy(false);
       };
       React.useEffect(() => { check(false); }, []);
+      const loadPk = async () => { try { const r = await api('/plugin/pkgs'); setPk(r); } catch (e) { /* 忽略 */ } };
+      React.useEffect(() => { loadPk(); }, []);
+      // 回到这个页面时把安装进度接上:先看内存里的,再补一次服务端状态
+      React.useEffect(() => {
+        const onState = (s) => setInst(s);
+        _instWin.listeners.add(onState);
+        setInst(_instWin.state);
+        loadPk();
+        (async () => {
+          if (_instWin.state && !_instWin.state.done) return;
+          let r = null;
+          try { r = await api('/plugin/install-status'); } catch (e) { r = null; }
+          const st = r && r.state;
+          if (!st) return;
+          const age = Date.now() - Date.parse(st.started || 0);
+          if (st.status === 'running' && age >= 0 && age < 10 * 60 * 1000) {
+            setInst({ log: (st.log || '安装中…') + '\n(已等待 ' + Math.round(age / 1000) + ' 秒)', busy: true });
+          } else if (st.status && st.status !== 'running') {
+            setInst({ log: st.log || '完成', done: true, app: st.application, version: st.version });
+          }
+        })();
+        return () => { _instWin.listeners.delete(onState); };
+      }, []);
       const download = async (r) => {
         if (!r.asset) { setMsg('这个版本没有可下载的安装包'); return; }
         const kb = Math.round((r.asset.size || 0) / 1024);
@@ -1272,12 +1344,39 @@ window.__ModuleLoader__.load({
                 r.asset ? (Math.round(r.asset.size / 1024) + ' KB') : '无安装包'),
               (r.version === cur)
                 ? h('span', { style: { fontSize: '10px', color: '#7bd88f', marginLeft: '8px' } }, '当前')
-                : h('button', { type: 'button', style: { ...S.btn, marginLeft: '8px', fontSize: '11px', padding: '2px 8px' }, disabled: busy || !r.asset, onClick: () => download(r) }, '下载'),
+                : h('span', { style: { marginLeft: '8px', display: 'inline-flex', gap: '4px' } },
+                  h('button', { type: 'button', style: { ...S.btn, fontSize: '11px', padding: '2px 8px' }, disabled: busy || !!(inst && inst.busy) || !r.asset, onClick: () => download(r) }, '下载'),
+                  h('button', { type: 'button', style: { ...S.btn, fontSize: '11px', padding: '2px 8px' }, disabled: busy || !!(inst && inst.busy) || !r.asset, onClick: () => _instRun(r.tag, r.asset) }, (inst && inst.busy) ? '安装中…' : '一键装')),
             )))
             : h('div', { style: { ...S.muted, fontSize: '11px' } }, (d && !d.ok) ? '(版本列表读取失败)' : '(没有历史版本)'),
+          (pk && pk.items && pk.items.length)
+            ? h('div', { style: { ...S.row, marginTop: '6px' } },
+              h('span', { style: { ...S.muted, fontSize: '10px' } },
+                '安装包缓存 ' + pk.items.length + ' 个 · ' + pk.totalMB + ' MB'),
+              h('button', {
+                type: 'button',
+                style: { ...S.btn, fontSize: '11px', padding: '2px 8px', marginLeft: '8px' },
+                onClick: async () => {
+                  const keep = (pk.items || []).filter((x) => x.current).map((x) => x.name);
+                  const del = (pk.items || []).filter((x) => !x.current);
+                  const go = window.confirm('要清理 ' + del.length + ' 个旧安装包吗?\n\n'
+                    + del.map((x) => '· ' + x.name + ' (' + x.mb + ' MB)').join('\n')
+                    + '\n\n会保留当前版本的包' + (keep.length ? '(' + keep[0] + ')' : '')
+                    + ',删掉后想再装旧版本需要重新下载。\n点「取消」则不动。');
+                  if (!go) return;
+                  try {
+                    const r = await api('/plugin/clean-pkgs', { keepCurrent: true });
+                    setMsg(r && r.ok ? ('已清理 ' + ((r.done || []).length) + ' 个,释放 ' + (r.freedMB || 0) + ' MB') : ('清理失败:' + ((r && r.error) || '未知')));
+                    await loadPk();
+                  } catch (e) { setMsg('清理失败:' + String((e && e.message) || e)); }
+                },
+              }, '清理旧包'),
+            )
+            : null,
           h('div', { style: { ...S.row, marginTop: '6px' } },
             h('button', { type: 'button', style: { ...S.btn, fontSize: '11px', padding: '3px 10px' }, disabled: busy, onClick: () => check(true) }, busy ? '检查中…' : '检查更新'),
           ),
+          inst ? h('pre', { style: { fontSize: '10px', lineHeight: 1.45, margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: inst.done ? (inst.app === 'failed' ? '#ff8080' : '#7bd88f') : '#bbb', background: '#1e1e20', border: '1px solid #333', borderRadius: '4px', padding: '6px', maxHeight: '120px', overflowY: 'auto' } }, inst.log) : null,
           msg ? h('div', { style: { fontSize: '11px', marginTop: '4px', wordBreak: 'break-all', color: msg.indexOf('已下载') === 0 ? '#7bd88f' : '#ff8080' } }, msg) : null,
         ) : null,
       );

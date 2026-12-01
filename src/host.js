@@ -12,6 +12,10 @@ import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { deflateSync } from 'node:zlib'
+import dns from 'node:dns'
+
+// Node 18+ 默认优先 IPv6;本机到 GitHub 的 IPv6 常被掐断,表现为 fetch failed(cause 里才是真原因)
+try { dns.setDefaultResultOrder('ipv4first') } catch (e) { /* 老 Node 没有这个 API,忽略 */ }
 
 const EXTS = ['.webp', '.png', '.jpg', '.jpeg', '.bmp']
 
@@ -634,7 +638,7 @@ async function imageSizeOfAsync(pythonPath, file) {
   }
 }
 
-export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir, runtimeEnv, config, getDirectoryPicker, llm }) {
+export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir, runtimeEnv, config, getDirectoryPicker, getPluginManager, llm }) {
   const SETUP_HOME = os.homedir()
   const envDirCfg = () => readSetupCfg(SETUP_HOME).envDir
   // 用户手动指定的 Python(设置里的下拉框);空 = 自动
@@ -1722,18 +1726,169 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       const dir = path.join(ws, 'dist')
       try { mkdirSync(dir, { recursive: true }) } catch (e) { /* 忽略 */ }
       const out = path.join(dir, fname)
-      const ctl = new AbortController()
-      const timer = setTimeout(() => ctl.abort(), 180000)
+      // 已经有同名的包就直接用(省一次下载)
       try {
-        const r = await fetch(url, { headers: { 'User-Agent': 'dsh-manga-workflow' }, signal: ctl.signal })
-        if (!r.ok) throw new Error('HTTP ' + r.status)
-        const buf = Buffer.from(await r.arrayBuffer())
-        writeFileSync(out, buf)
-        return json(res, 200, { ok: true, file: out, size: buf.length })
+        const st = statSync(out)
+        if (st && st.size > 10 * 1024) {
+          return json(res, 200, { ok: true, file: out, size: st.size, cached: true })
+        }
+      } catch (e) { /* 没有就继续下载 */ }
+      // GitHub 直连在国内经常被掐断,按顺序再试几个加速镜像;成功的那个记下来,下次优先
+      const MIRROR_FILE = path.join(os.homedir(), '.manga-workflow', 'download-mirror.json')
+      const MIRROR_HOSTS = ['https://ghfast.top/', 'https://gh-proxy.com/', 'https://ghproxy.net/']
+      const readMirror = () => { try { return Number(JSON.parse(readFileSync(MIRROR_FILE, 'utf8')).prefer) || 0 } catch (e) { return 0 } }
+      const saveMirror = (i) => { try { mkdirSync(path.dirname(MIRROR_FILE), { recursive: true }); writeFileSync(MIRROR_FILE, JSON.stringify({ prefer: i })) } catch (e) { /* 忽略 */ } }
+      const order = [0].concat(MIRROR_HOSTS.map((h, i) => i + 1))
+      const prev = readMirror()
+      if (prev > 0 && prev <= MIRROR_HOSTS.length) {
+        const k = order.indexOf(prev)
+        if (k > 0) { order.splice(k, 1); order.unshift(prev) }
+      }
+      const tried = []
+      for (const idx of order) {
+        const target = idx === 0 ? url : (MIRROR_HOSTS[idx - 1] + url)
+        const label = idx === 0 ? 'GitHub' : MIRROR_HOSTS[idx - 1]
+        const ctl = new AbortController()
+        const timer = setTimeout(() => ctl.abort(), 45000)
+        try {
+          const r = await fetch(target, { headers: { 'User-Agent': 'dsh-manga-workflow' }, signal: ctl.signal, redirect: 'follow' })
+          if (!r.ok) throw new Error('HTTP ' + r.status)
+          const buf = Buffer.from(await r.arrayBuffer())
+          if (buf.length < 10 * 1024) throw new Error('包太小(' + buf.length + ' 字节)')
+          writeFileSync(out, buf)
+          saveMirror(idx)
+          return json(res, 200, { ok: true, file: out, size: buf.length, via: label })
+        } catch (e) {
+          const msg = (e && e.name === 'AbortError') ? '超时' : String((e && e.message) || e)
+          const cause = (e && e.cause && (e.cause.code || e.cause.message)) || ''
+          tried.push(label + ' → ' + msg + (cause ? ' [' + cause + ']' : ''))
+        } finally { clearTimeout(timer) }
+      }
+      return json(res, 500, { ok: false, error: '下载失败:所有线路都不通(' + tried.join('; ') + ')。可先在浏览器手动下载,再把 tgz 放进 ' + dir })
+    }
+
+    // ---- 安装包缓存(dist 下的 tgz):列出 / 清理旧包 ----
+    function _distDir() {
+      const ws = String(readUiSettings().workspaceDir || '').trim() || os.homedir()
+      return path.join(ws, 'dist')
+    }
+    function _pkgItems() {
+      const dir = _distDir()
+      const cur = currentVersion()
+      const want = 'dsh-manga-workflow-' + cur + '.tgz'
+      let names = []
+      try { names = readdirSync(dir).filter((f) => /\.tgz$/i.test(f) && /^dsh-manga-workflow-/.test(f)) } catch (e) { names = [] }
+      const items = []
+      for (const n of names) {
+        const f = path.join(dir, n)
+        let bytes = 0
+        try { bytes = statSync(f).size } catch (e) { continue }
+        items.push({ name: n, file: f, bytes, mb: Math.round(bytes / 1048576 * 10) / 10, current: n === want })
+      }
+      items.sort((a, b) => b.bytes - a.bytes)
+      return { dir, items, totalBytes: items.reduce((x, y) => x + y.bytes, 0), current: cur }
+    }
+
+    // ---- 一键安装:调用 DSH 的 pluginManager 服务把下载好的 tgz 装上 ----
+    const _PLUGIN_NAME = 'dsh-manga-workflow'
+    const _INSTALL_STATE = path.join(os.homedir(), '.manga-workflow', 'plugin-install.json')
+    const _appNote = (a) => a === 'applied' ? '已生效'
+      : a === 'restart-required' ? '需要重启 DSH 才生效'
+        : a === 'overridden' ? '被更高优先级的设置覆盖'
+          : a === 'cancelled' ? '已取消'
+            : a === 'failed' ? '失败' : '未知结果'
+    const _readInstallState = () => { try { return JSON.parse(readFileSync(_INSTALL_STATE, 'utf8')) } catch { return null } }
+    const _writeInstallState = (s) => {
+      try { mkdirSync(path.dirname(_INSTALL_STATE), { recursive: true }); writeFileSync(_INSTALL_STATE, JSON.stringify(s, null, 2)) } catch { /* 忽略 */ }
+    }
+
+    if (name === 'plugin/pkgs') {
+      const info = _pkgItems()
+      return json(res, 200, { ok: true, dir: info.dir, current: info.current, totalMB: Math.round(info.totalBytes / 1048576 * 10) / 10, items: info.items.map(({ name: n, bytes, mb, current }) => ({ name: n, bytes, mb, current })) })
+    }
+    if (name === 'plugin/clean-pkgs' && req.method === 'POST') {
+      const raw = await readBody(req)
+      let body = {}
+      try { body = JSON.parse(raw || '{}') } catch {}
+      const info = _pkgItems()
+      const keepCur = body.keepCurrent !== false
+      const keepNames = new Set(info.items.filter((x) => (keepCur ? x.current : false)).map((x) => x.name))
+      if (Array.isArray(body.keep)) body.keep.forEach((n) => keepNames.add(String(n)))
+      const done = []
+      for (const it of info.items) {
+        if (keepNames.has(it.name)) continue
+        try { unlinkSync(it.file); done.push({ name: it.name, mb: it.mb }) } catch (e) { /* 忽略单个失败 */ }
+      }
+      return json(res, 200, { ok: true, done, freedMB: Math.round(done.reduce((x, y) => x + y.mb, 0) * 10) / 10 })
+    }
+    if (name === 'plugin/available') {
+      const pm = typeof getPluginManager === 'function' ? getPluginManager() : null
+      if (!pm || typeof pm.installBundle !== 'function') return json(res, 200, { ok: true, available: false })
+      try {
+        const list = await pm.listBundles()
+        const me = (Array.isArray(list) ? list : []).find((b) => b && b.name === _PLUGIN_NAME) || null
+        return json(res, 200, {
+          ok: true,
+          available: true,
+          current: me ? { version: me.version || '', enabled: !!me.enabled, source: me.source || '' } : null,
+        })
       } catch (e) {
-        const msg = (e && e.name === 'AbortError') ? '下载超时' : String((e && e.message) || e)
-        return json(res, 500, { ok: false, error: '下载失败: ' + msg })
-      } finally { clearTimeout(timer) }
+        return json(res, 200, { ok: true, available: true, error: String((e && e.message) || e) })
+      }
+    }
+
+    if (name === 'plugin/install' && req.method === 'POST') {
+      const raw = await readBody(req)
+      let body = {}
+      try { body = JSON.parse(raw || '{}') } catch { /* 空请求体 */ }
+      const file = String(body.file || '').trim()
+      if (!file) return json(res, 400, { ok: false, error: '缺少 file(安装包路径)' })
+      if (!/\.tgz$/i.test(file)) return json(res, 400, { ok: false, error: '只支持 .tgz 安装包' })
+      if (!existsSync(file)) return json(res, 400, { ok: false, error: '文件不存在: ' + file })
+      const pm = typeof getPluginManager === 'function' ? getPluginManager() : null
+      if (!pm || typeof pm.installBundle !== 'function') {
+        return json(res, 200, {
+          ok: false,
+          available: false,
+          error: '当前 DSH 没有插件管理服务,请到插件管理里手动「移除 → 安装」',
+        })
+      }
+      const st = {
+        id: 'install-' + Date.now(),
+        file,
+        sizeMB: Math.round((statSync(file).size || 0) / 1048576 * 10) / 10,
+        started: new Date().toISOString(),
+        status: 'running',
+        application: null,
+        log: '已排队,马上开始…',
+      }
+      _writeInstallState(st)
+      // 先回包,再在后台装:安装过程会把本插件重载,晚一点开工才不会丢掉这个响应
+      json(res, 200, { ok: true, id: st.id, file, sizeMB: st.sizeMB })
+      setTimeout(async () => {
+        const lines = [st.log]
+        const push = (t) => { lines.push(t); st.log = lines.join('\n'); _writeInstallState(st) }
+        try {
+          push('开始安装: ' + path.basename(file) + '(' + st.sizeMB + ' MB)')
+          const r = await pm.installBundle(file, { enabled: true, saveExact: true })
+          if (r && r.error) push('错误: ' + (r.error.code || '') + (r.error.diagnostic ? ' ' + r.error.diagnostic : ''))
+          if (r && Array.isArray(r.warnings) && r.warnings.length) push('提示: ' + r.warnings.join('; '))
+          if (r && Array.isArray(r.pendingBuilds) && r.pendingBuilds.length) push('待批准的构建脚本: ' + r.pendingBuilds.join(', '))
+          st.application = (r && r.application) || null
+          st.version = (r && r.version) || null
+          st.status = (r && r.application === 'failed') ? 'failed' : 'done'
+          push('结果: ' + _appNote(st.application) + (st.version ? '(版本 ' + st.version + ')' : ''))
+        } catch (e) {
+          st.status = 'failed'
+          push('安装失败: ' + String((e && e.message) || e))
+        }
+        _writeInstallState(st)
+      }, 400)
+      return
+    }
+
+    if (name === 'plugin/install-status') {
+      return json(res, 200, { ok: true, state: _readInstallState() })
     }
 
     if (name === 'settings/ui') {
