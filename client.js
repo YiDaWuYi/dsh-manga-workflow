@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.21';
+  const APP_VERSION = 'V1.16.22';
 
     const React = require('react');
     const h = React.createElement;
@@ -1225,34 +1225,19 @@ window.__ModuleLoader__.load({
         + '确定继续?点「取消」则什么也不做。')
       if (!go) return
       _instWin.busy = true
-      const t0 = Date.now()
-      const tick = (log) => _instSet({ log: log + '\n(已等待 ' + Math.round((Date.now() - t0) / 1000) + ' 秒;可以切页面,回来会继续)', busy: true })
+      _instSet({ log: '下载中…', busy: true, startedAt: Date.now() })
       try {
-        tick('下载中…')
         const out = await api('/update/download', { url: asset.url, name: asset.name })
         if (!out || !out.ok) throw new Error((out && out.error) || '下载失败')
-        tick('已下载 ' + (Math.round((out.size || 0) / 1048576 * 10) / 10) + ' MB,开始安装…')
+        _instSet({ log: '已下载 ' + (Math.round((out.size || 0) / 1048576 * 10) / 10) + ' MB,开始安装…', busy: true, startedAt: Date.now() })
         const start = await api('/plugin/install', { file: out.file })
         if (!start || !start.ok) throw new Error((start && start.error) || '安装未能开始')
-        let fin = null
-        for (let i = 0; i < 240; i++) {
-          await new Promise((z) => setTimeout(z, 1000))
-          let s = null
-          try { s = await api('/plugin/install-status') } catch (e) { s = null }
-          const st = s && s.state
-          if (st) {
-            if (st.status && st.status !== 'running') { fin = st; break }
-            tick(st.log || '安装中…')
-          } else {
-            tick('插件正在重载,页面稍后刷新即可')
-          }
-        }
-        if (fin) _instSet({ log: fin.log || '完成', done: true, app: fin.application, version: fin.version })
-        else _instSet({ log: '等待超时,请刷新面板确认当前版本', done: true })
+        // 之后由面板每秒轮询 /plugin/install-status;插件重载导致面板重挂也能自动接上
+        _instSet({ log: '安装中…(插件重载时面板会闪一下,属正常)', busy: true, startedAt: Date.now() })
       } catch (e) {
+        _instWin.busy = false
         _instSet({ log: '失败: ' + String((e && e.message) || e), done: true })
       }
-      _instWin.busy = false
     }
 
     function UpdatePanel() {
@@ -1262,6 +1247,7 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false);
       const [inst, setInst] = React.useState(_instWin.state);
       const [pk, setPk] = React.useState(null);
+      const [now, setNow] = React.useState(Date.now());
       const check = async (force) => {
         setBusy(true);
         try {
@@ -1295,6 +1281,23 @@ window.__ModuleLoader__.load({
         })();
         return () => { _instWin.listeners.delete(onState); };
       }, []);
+      // 安装中:每秒刷新「已等待」计时,并每 1.5 秒问一次宿主;插件重载导致面板重挂后会自动重新开始轮询
+      React.useEffect(() => {
+        if (!(inst && inst.busy && !inst.done)) return undefined;
+        setNow(Date.now());
+        const idTick = setInterval(() => setNow(Date.now()), 1000);
+        const idPoll = setInterval(async () => {
+          let r = null;
+          try { r = await api('/plugin/install-status'); } catch (e) { r = null; }
+          const st = r && r.state;
+          if (!st) return;
+          if (st.status && st.status !== 'running') {
+            _instWin.busy = false;
+            _instSet({ log: st.log || '完成', done: true, app: st.application, version: st.version });
+          }
+        }, 1500);
+        return () => { clearInterval(idTick); clearInterval(idPoll); };
+      }, [inst && inst.busy, inst && inst.done]);
       const download = async (r) => {
         if (!r.asset) { setMsg('这个版本没有可下载的安装包'); return; }
         const kb = Math.round((r.asset.size || 0) / 1024);
@@ -1376,7 +1379,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { ...S.row, marginTop: '6px' } },
             h('button', { type: 'button', style: { ...S.btn, fontSize: '11px', padding: '3px 10px' }, disabled: busy, onClick: () => check(true) }, busy ? '检查中…' : '检查更新'),
           ),
-          inst ? h('pre', { style: { fontSize: '10px', lineHeight: 1.45, margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: inst.done ? (inst.app === 'failed' ? '#ff8080' : '#7bd88f') : '#bbb', background: '#1e1e20', border: '1px solid #333', borderRadius: '4px', padding: '6px', maxHeight: '120px', overflowY: 'auto' } }, inst.log) : null,
+          inst ? h('pre', { style: { fontSize: '10px', lineHeight: 1.45, margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: inst.done ? (inst.app === 'failed' ? '#ff8080' : '#7bd88f') : '#bbb', background: '#1e1e20', border: '1px solid #333', borderRadius: '4px', padding: '6px', maxHeight: '120px', overflowY: 'auto' } }, (inst.log || '') + ((inst.busy && !inst.done) ? ('\n(已等待 ' + Math.max(0, Math.round((now - (inst.startedAt || now)) / 1000)) + ' 秒;可以切页面,回来接着看)') : '')) : null,
           msg ? h('div', { style: { fontSize: '11px', marginTop: '4px', wordBreak: 'break-all', color: msg.indexOf('已下载') === 0 ? '#7bd88f' : '#ff8080' } }, msg) : null,
         ) : null,
       );

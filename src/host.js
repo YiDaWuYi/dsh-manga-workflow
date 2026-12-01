@@ -1744,25 +1744,45 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         const k = order.indexOf(prev)
         if (k > 0) { order.splice(k, 1); order.unshift(prev) }
       }
-      const tried = []
-      for (const idx of order) {
-        const target = idx === 0 ? url : (MIRROR_HOSTS[idx - 1] + url)
-        const label = idx === 0 ? 'GitHub' : MIRROR_HOSTS[idx - 1]
-        const ctl = new AbortController()
-        const timer = setTimeout(() => ctl.abort(), 45000)
-        try {
-          const r = await fetch(target, { headers: { 'User-Agent': 'dsh-manga-workflow' }, signal: ctl.signal, redirect: 'follow' })
-          if (!r.ok) throw new Error('HTTP ' + r.status)
-          const buf = Buffer.from(await r.arrayBuffer())
-          if (buf.length < 10 * 1024) throw new Error('包太小(' + buf.length + ' 字节)')
-          writeFileSync(out, buf)
-          saveMirror(idx)
-          return json(res, 200, { ok: true, file: out, size: buf.length, via: label })
-        } catch (e) {
-          const msg = (e && e.name === 'AbortError') ? '超时' : String((e && e.message) || e)
-          const cause = (e && e.cause && (e.cause.code || e.cause.message)) || ''
-          tried.push(label + ' → ' + msg + (cause ? ' [' + cause + ']' : ''))
-        } finally { clearTimeout(timer) }
+      // 四条线路同时起跑,谁先成功用谁(单条失败不影响其它;全部 40 秒内没有结果就报错)
+      const targets = order.map((idx) => ({
+        idx,
+        label: idx === 0 ? 'GitHub' : MIRROR_HOSTS[idx - 1],
+        url: idx === 0 ? url : (MIRROR_HOSTS[idx - 1] + url),
+      }))
+      const ctls = targets.map(() => new AbortController())
+      const timers = ctls.map((c) => setTimeout(() => c.abort(), 40000))
+      const tries = targets.map((t, i) => (async () => {
+        const r = await fetch(t.url, { headers: { 'User-Agent': 'dsh-manga-workflow' }, signal: ctls[i].signal, redirect: 'follow' })
+        if (!r.ok) throw new Error(t.label + ' → HTTP ' + r.status)
+        const buf = Buffer.from(await r.arrayBuffer())
+        if (buf.length < 10 * 1024) throw new Error(t.label + ' → 包太小(' + buf.length + ' 字节)')
+        return { idx: t.idx, label: t.label, buf }
+      })())
+      let winner = null
+      const failures = []
+      try {
+        winner = await Promise.any(tries)
+      } catch (e) {
+        const errs = (e && e.errors) || []
+        for (const x of errs) {
+          const msg = (x && x.name === 'AbortError') ? '超时' : String((x && x.message) || x)
+          const cause = (x && x.cause && (x.cause.code || x.cause.message)) || ''
+          failures.push(msg + (cause ? ' [' + cause + ']' : ''))
+        }
+      } finally {
+        ctls.forEach((c) => { try { c.abort() } catch (e2) { /* 已经结束 */ } })
+        timers.forEach((t) => clearTimeout(t))
+      }
+      if (!winner) {
+        return json(res, 500, { ok: false, error: '下载失败:所有线路都不通(' + (failures.join('; ') || '超时') + ')。可先在浏览器手动下载,再把 tgz 放进 ' + dir })
+      }
+      try {
+        writeFileSync(out, winner.buf)
+        saveMirror(winner.idx)
+        return json(res, 200, { ok: true, file: out, size: winner.buf.length, via: winner.label })
+      } catch (e) {
+        return json(res, 500, { ok: false, error: '下载成功但写文件失败: ' + String((e && e.message) || e) })
       }
       return json(res, 500, { ok: false, error: '下载失败:所有线路都不通(' + tried.join('; ') + ')。可先在浏览器手动下载,再把 tgz 放进 ' + dir })
     }
