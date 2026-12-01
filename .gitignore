@@ -5,3 +5,9 @@ CON
 __pycache__/
 *.pyc
 _lama_io/
+
+# 本机调试脚本,不进仓库(含本机路径/书名)
+scripts/_test_detect.py
+scripts/gen_bat.py
+scripts/run_auto_bench.py
+scripts/run_auto_bench2.py

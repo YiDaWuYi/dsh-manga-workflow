@@ -412,7 +412,7 @@
 
 - `node --check src/host.js`、`node --check index.js`、`node --check client.js` 通过。
 - `out/_pyoption_test.mjs` 覆盖版本分级与下拉框排序:3.12/3.13/3.11 依赖齐全 → best;3.10/3.9/3.14 → ok;3.15 → tooNew;缺依赖 → noDeps;3.8 / 空 / 乱码 → bad,排序结果 first=3.12(缺 0)、last=tooNew,全部 PASS。
-- 模拟「环境变量被裁剪」的进程(删掉 `LOCALAPPDATA`/`PROGRAMFILES`、PATH 只留系统目录)调用 `resolveRuntimeAsync({ refresh: true })`:自动发现成功列出 `C:\Users\user\AppData\Local\Programs\Python\Python315\python.exe`(source「系统已安装」),轨迹日志完整写出 7 条候选记录。
+- 模拟「环境变量被裁剪」的进程(删掉 `LOCALAPPDATA`/`PROGRAMFILES`、PATH 只留系统目录)调用 `resolveRuntimeAsync({ refresh: true })`:自动发现成功列出 `%LOCALAPPDATA%\Programs\Python\Python315\python.exe`(source「系统已安装」),轨迹日志完整写出 7 条候选记录。
 - 沙箱内 spawn 子进程会被拒(`EPERM`),真实探测仍以 DSH 进程内的结果为准。
 
 ## [1.16.2] — 2026-12-01
