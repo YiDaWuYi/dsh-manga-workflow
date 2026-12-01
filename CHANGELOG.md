@@ -5,6 +5,169 @@
 
 > **发版规则**:版本号命名、日志格式与发版检查清单见 [RELEASING.md](./RELEASING.md)。
 
+## [1.16.12] — 2026-12-01
+
+**主题:不同版本的依赖分开管,可切换/删除**
+
+### 新增
+
+- 设置页新增「Python 环境」列表:自动找出工作区 `_venv`、当前安装位置、以及各盘根目录下的 `dsh-manga-env*`,每条显示 Python 版本、占用大小、是否在用,并可一键「切换」或「删除」。
+- 新增宿主接口 `env/list`、`env/use`、`env/delete`。
+
+### 改进
+
+- 每个环境就是一个独立的依赖集合(3.12 的 torch 不能给 3.15 用),切换后「引擎检测」会立刻按新环境重新判断。
+- 删除有保护:正在使用的环境要先切换才能删;工作区默认 `_venv` 不提供删除入口;删除前列出目录并二次确认。
+
+### 修复
+
+- 之前换 Python 只能靠「安装位置」文本框改路径,旧环境容易残留成孤儿目录;现在能在列表里看到并清掉。
+
+### 测试
+
+- `node --check src/host.js`、`client.js` 通过;
+- `readVenvBase` 对真实 `_venv` 读出 3.12.14、对伪造 3.15.2 的 `pyvenv.cfg` 读出 3.15;
+- `env/delete` 的拒绝分支(在用 / 工作区默认环境)在代码层核对。
+
+## [1.16.11] — 2026-12-01
+
+**主题:缓存与模型可按单个模型/版本删除**
+
+### 新增
+
+- 「缓存与模型」里每个模型目录会展开成可单独删除的条目:PyTorch/LaMa 显示 `hub\checkpoints`,HuggingFace 显示 `hub\models--<作者>--<模型>`,EasyOCR 显示每个 `*.pth`,每项都带大小,可单项勾选、全选、清空。
+
+### 改进
+
+- 删除改为按绝对路径逐项处理(`POST /cache/delete { paths }`),只接受位于已识别模型目录之下的路径,遇到符号链接/目录联接一律拒绝;旧的整体删目录接口仍然保留。
+- 按钮文案改成「删除选中(N)」,先勾选再删,不会一键全清。
+
+### 修复
+
+- 之前删模型只能整块删(删 HuggingFace 就等于把这台机器上所有 HF 模型一起删),现在可以只删某一份模型权重。
+
+### 测试
+
+- `node --check src/host.js`、`client.js` 通过;
+- 用真实目录跑 `childUnits`: `_hfcache` → `hub\models--kha-white--manga-ocr-base` 423.7 MB、`_torchcache` → `hub\checkpoints` 196.1 MB、`_easyocr` → craft 79.3 / korean 15.3 / english 14.4 MB,三处条目与大小均正确。
+
+## [1.16.10] — 2026-12-01
+
+**主题:3.15 提示写明 OCR 依赖暂无安装包**
+
+### 新增
+
+- 无
+
+### 改进
+
+- 引擎检测里的 Python 版本提示改成具体到包名:检测到 3.15 时直接说明「pyclipper、fugashi 官方还没有 3.15 安装包,装 OCR 依赖会失败,要做 OCR 请换 3.12 或 3.13」,不再笼统说「依赖可能没跟上」。
+
+### 修复
+
+- 修正上一版提示里「PyMuPDF 要 2.0+、torch 要 2.15+」的说法:这两个其实已有 3.15 轮子,真正卡住的是 easyocr/manga-ocr 依赖的编译型包。
+
+### 测试
+
+- `node --check src/host.js` 通过;
+- 文案核对:3.15 → 新提示,3.12/3.13 → 空串,未检测到 → 安装指引。
+
+## [1.16.9] — 2026-12-01
+
+**主题:安装日志落盘,DSH 重启也看得到上次装到哪**
+
+### 改进
+
+- 每次「装基础依赖 / 装 OCR 依赖 / 装 GPU 去字」都会把 pip 的完整输出写到
+  `%USERPROFILE%\.manga-workflow\install-<tier>-<时间戳>.log`,不再只存在界面里。
+- 安装状态同时写进 `%USERPROFILE%\.manga-workflow\install-state.json`(id / tier / started / status / code / logFile)。
+
+### 修复
+
+- 修:安装过程中 DSH 被关掉或重启,回到面板只看到空白,不知道上次装到哪一步——
+  现在会显示「上次安装没跑完(通常是安装时关掉/重启了 DSH)」并附日志尾部与日志文件路径。
+
+### 测试
+
+- `node --check client.js`、`node --check src/host.js` 通过。
+- `job/active`:内存里有正在跑的 `setup:*` 任务就返回它;没有则读 `install-state.json`,
+  若状态是 `running` 且开始时间在 24 小时内,就把日志尾部与中断说明返回给面板(并把状态改成 `reported`,只提示一次)。
+
+## [1.16.8] — 2026-12-01
+
+**主题:装依赖切走再回来会自动续接**
+
+### 改进
+
+- 安装依赖改成真正的后台任务:切到别的对话、刷新面板、关掉设置页,安装进程都继续跑(它本来就在宿主的后台跑,不在页面里)。
+- 回到工作台时自动「续接」:面板启动时查询 `/job/active`,把正在跑的安装任务重新接上,日志和进度一起恢复,按钮继续显示「安装中…」,跑完自动刷新环境检测。
+
+### 修复
+
+- 修:点「装基础依赖 / 装 OCR 依赖」后切到别的对话再回来,安装进度消失、看起来像被取消(实际进程还在跑,只是界面把任务弄丢了)。
+
+### 测试
+
+- `node --check client.js`、`node --check src/host.js` 通过。
+- 新增宿主接口 `job/active`:在所有 `jobs` 里找 `status === 'running'` 且 `step` 以 `setup:` 开头的最新一条,返回 `{ ok, job: { id, tier, status, started, log } }`;没有则返回 `{ ok: true, job: null }`。
+
+## [1.16.7] — 2026-12-01
+
+**主题:Python 3.15 上装 OCR 依赖不再卡在 scikit-image**
+
+### 改进
+
+- `requirements-ocr.txt` 增加两条按 Python 版本生效的约束:
+  - `scikit-image==0.27.0rc1; python_version >= "3.15"` —— easyocr 依赖 scikit-image,而 0.26.0 的 Windows 安装包只做到 3.14,3.15 上会退回去源码编译,本机没有 MSVC 就直接失败;0.27.0rc1 有 3.15 的安装包。
+  - `transformers>=4.45.0,<5` —— manga-ocr 0.1.16 是按 transformers 4.x 写的,避免被装到 5.x。
+
+### 修复
+
+- 修:Python 3.15 环境点「装 OCR 依赖」报 `error: metadata-generation-failed` / `Unknown compiler(s): [['icl'], ['cl'], ['cc'], ...]`(scikit-image 源码编译失败)。
+
+### 测试
+
+- 在 `E:\dsh-manga-env`(3.15.2)执行 `pip install --dry-run -r requirements-ocr.txt`: 全部依赖均可解析到安装包、无源码编译 —— `scikit-image-0.27.0rc1`、`transformers-4.57.6`、`torch-2.15.0`、`torchvision-0.29.2`、`easyocr-1.7.2`、`manga-ocr-0.1.16`,0 报错。
+
+## [1.16.6] — 2026-12-01
+
+**主题:选了版本就自动用「装了依赖」的那个环境;重新检测有反馈**
+
+### 改进
+
+- 手动选了基础解释器(如 `...\Python315\python.exe`)时,如果「安装位置」里已经用它建出了 venv,现在会自动改用那个 venv 去跑脚本/查依赖。
+  以前会拿没装依赖的基础解释器去查,面板永远显示「缺 8 个依赖」,看起来像装依赖没生效。
+- 「重新检测」按钮:点击后显示「检测中…」并禁用,完成后在按钮右侧显示「已刷新 时:分:秒」,结果没变化时也不会再像没反应。
+
+### 修复
+
+- 修:装完基础依赖、点「重新检测」仍全红(实际依赖已装进 `E:\dsh-manga-env`,但探测用的是 `Programs\Python\Python315\python.exe`)。
+
+### 测试
+
+- `node --check src/host.js`、`client.js` 通过。
+- 用真实目录验证候选顺序:传入 `pythonPath=...\Python315\python.exe` + `envDir=E:\dsh-manga-env`,
+  第一个候选变为 `E:\dsh-manga-env\Scripts\python.exe`,来源标注「安装位置(带依赖)」。
+
+## [1.16.5] — 2026-12-01
+
+**主题:修复装依赖时找不到 requirements 清单**
+
+### 改进
+
+- 装依赖前先确认「清单在哪」:依次在「配置的脚本目录 → 实际生效的脚本目录 → 插件自带 scripts → 工具目录」里找
+  `requirements-<tier>.txt`,任何一处有就用,不再只认一个目录。
+
+### 修复
+
+- 修:工作区里的 `manga_tool` 只有 `.py` 脚本、没有 `requirements-*.txt` 时,一键装依赖会直接失败并报
+  「缺少依赖清单:E:\...\manga_tool\requirements-base.txt」。现在会自动改用插件自带的清单。
+- 修:失败信息现在会列出「找过哪些目录」,不再只说缺文件,方便判断是不是包没装全。
+
+### 测试
+
+- `node --check src/host.js` 通过;用假目录验证 `scriptsDir` 指向无清单的目录时能回退到插件自带清单。
+
 ## [1.16.4] — 2026-12-01
 
 **主题:环境底座与所选 Python 不一致时提示,并可一键换目录**

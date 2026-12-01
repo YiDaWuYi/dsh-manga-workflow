@@ -2,7 +2,7 @@
  * Host half of the manga workbench: serves /manga-desk/* routes used by the
  * sidebar panel and runs the local workflow scripts on request.
  */
-import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, mkdirSync, statSync, unlinkSync, copyFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, mkdirSync, statSync, lstatSync, unlinkSync, copyFileSync, rmSync } from 'node:fs'
 import { spawn, spawnSync, execFileSync, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { ensureProject, findProject, ensureDoneDir, listProjects, touchProject, projectsRoot, doneRoot } from './project.js'
@@ -380,9 +380,27 @@ function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg, refresh })
     if (out.some((o) => String(o.path).toLowerCase() === k)) return
     out.push({ path: p, source })
   }
-  add(pythonPath, '插件配置')
-  add(process.env.DSH_MANGA_PYTHON, '环境变量 DSH_MANGA_PYTHON')
   const envDir = String(envDirArg || '').trim()
+  // 用户手动指定的若是「基础解释器」(如 ...\Python315\python.exe),而安装位置里已经用
+  // 它建出了 venv(依赖装在那里面),就自动改用那个 venv——否则会拿没装依赖的基础解释器
+  // 去查依赖,面板永远显示缺包。
+  let pin = pythonPath
+  if (pin && envDir) {
+    const venvPy = process.platform === 'win32'
+      ? path.join(envDir, 'Scripts', 'python.exe')
+      : path.join(envDir, 'bin', 'python')
+    if (existsSync(venvPy)) {
+      const base = readVenvBase(envDir)
+      try {
+        if (base && base.home &&
+            path.resolve(base.home).toLowerCase() === path.dirname(path.resolve(pin)).toLowerCase()) {
+          pin = venvPy
+        }
+      } catch (e) { /* 比较失败就不换 */ }
+    }
+  }
+  add(pin, pin && pin !== pythonPath ? '安装位置(带依赖)' : '插件配置')
+  add(process.env.DSH_MANGA_PYTHON, '环境变量 DSH_MANGA_PYTHON')
   if (envDir) {
     add(path.join(envDir, 'Scripts', 'python.exe'), '安装位置')
     add(path.join(envDir, 'bin', 'python'), '安装位置')
@@ -422,7 +440,7 @@ function pythonNoteFor(py) {
   }
   const min = Number(String(py.version || '').split('.')[1] || 0)
   if (min >= 15) {
-    return `检测到 Python ${py.version}(很新)。PyMuPDF 要 2.0+、torch 要 2.15+ 才有 3.15 的安装包;若 pip 提示找不到可用版本,说明依赖还没跟上,换 3.12 或 3.13 最省事`
+    return `检测到 Python ${py.version}。标框/翻译/嵌字能跑,但 OCR 依赖里的 pyclipper、fugashi 官方还没有 3.15 的安装包(要自己装 C++ 编译工具才能编译),装 OCR 依赖会失败。要做 OCR 请换 3.12 或 3.13。`
   }
   if (min >= 14) {
     return `检测到 Python ${py.version}(较新)。个别依赖要最新版本才有安装包;装依赖报错就换 3.12 或 3.13`
@@ -885,8 +903,22 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       const target = existsSync(venvPy) ? venvPy : py.path
       onData && onData('[2/3] 升级 pip\n')
       await runCmd(target, ['-m', 'pip', 'install', '--upgrade', 'pip'])
-      const req = path.join(scriptsDir, 'requirements-' + tier + '.txt')
-      if (!existsSync(req)) return { code: -1, out: '', err: '缺少依赖清单:' + req }
+      // 依赖清单可能只存在于插件自带 scripts 目录(工作区的 manga_tool 只有 .py),
+      // 所以按「配置的脚本目录 → 实际生效目录 → 插件自带 → 工具目录」依次找。
+      const reqDirs = []
+      const addReqDir = (d) => { if (d && reqDirs.indexOf(d) < 0) reqDirs.push(d) }
+      addReqDir(scriptsDir)
+      addReqDir(_rt0.scripts && _rt0.scripts.dir)
+      addReqDir(path.join(PLUGIN_DIR || '.', 'scripts'))
+      addReqDir(toolScriptsDir)
+      let req = ''
+      for (const d of reqDirs) {
+        const p = path.join(d, 'requirements-' + tier + '.txt')
+        if (existsSync(p)) { req = p; break }
+      }
+      if (!req) {
+        return { code: -1, out: '', err: '缺少依赖清单 requirements-' + tier + '.txt,找过:' + reqDirs.join(' / ') }
+      }
       onData && onData('[3/3] 安装 ' + tier + ' 依赖(可能需要几分钟)\n')
       const r2 = await runCmd(target, ['-m', 'pip', 'install', '-r', req])
       _PY_CACHE.clear()
@@ -1456,6 +1488,52 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       walk(dir)
       return Math.round(total / (1024 * 1024) * 10) / 10
     }
+    // 把一个模型目录拆成「可单独删除的单位」:
+    // - 子项是文件 → 文件本身;
+    // - 子项是目录、里面还有子目录 → 展开到那些子目录(例:_hfcache\hub\models--xxx);
+    // - 子项目录里全是较大的文件 → 展开成单个文件(例:_easyocr\model\korean_g2.pth);
+    // - 其余情况 → 整个子目录当一个单位。
+    const BIG_FILE = 2 * 1024 * 1024
+    function childUnits(dir) {
+      const out = []
+      let names = []
+      try { names = readdirSync(dir) } catch { return out }
+      const statOf = (p) => { try { return statSync(p) } catch { return null } }
+      const pushUnit = (name, p, st) => {
+        const sizeMB = Math.round(st.size / 1048576 * 10) / 10
+        if (sizeMB > 0) out.push({ name, path: p, sizeMB })
+      }
+      for (const name of names) {
+        const p = path.join(dir, name)
+        const st = statOf(p)
+        if (!st) continue
+        if (!st.isDirectory()) { pushUnit(name, p, st); continue }
+        if (name.startsWith('.')) continue
+        let inner = []
+        try { inner = readdirSync(p) } catch { inner = [] }
+        const subDirs = []
+        const files = []
+        for (const n of inner) {
+          const q = path.join(p, n)
+          const s2 = statOf(q)
+          if (!s2) continue
+          if (s2.isDirectory()) { if (!n.startsWith('.')) subDirs.push({ n, q, s2 }) } else files.push({ n, q, s2 })
+        }
+        if (subDirs.length) {
+          for (const d of subDirs) {
+            const sizeMB = Math.round(dirSizeMB(d.q) * 10) / 10
+            if (sizeMB > 0) out.push({ name: name + '\\' + d.n, path: d.q, sizeMB })
+          }
+        } else if (files.length && files.every((f) => f.s2.size >= BIG_FILE)) {
+          for (const f of files) pushUnit(name + '\\' + f.n, f.q, f.s2)
+        } else {
+          const sizeMB = Math.round(dirSizeMB(p) * 10) / 10
+          if (sizeMB > 0) out.push({ name, path: p, sizeMB })
+        }
+      }
+      return out.sort((a, b) => b.sizeMB - a.sizeMB)
+    }
+
     function cacheItems() {
       const root = cacheRoot()
       const items = [
@@ -1471,7 +1549,10 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         let exists = false
         try { exists = existsSync(it.dir) } catch { exists = false }
         if (!exists) continue
-        out.push({ key: it.key, label: it.label, kind: it.kind, dir: it.dir, sizeMB: dirSizeMB(it.dir) })
+        out.push({
+          key: it.key, label: it.label, kind: it.kind, dir: it.dir,
+          sizeMB: dirSizeMB(it.dir), children: childUnits(it.dir),
+        })
       }
       return out
     }
@@ -1521,6 +1602,40 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
           freed += before
         } catch (e) {
           return json(res, 500, { ok: false, error: `删除 ${it.label} 失败: ${String(e && e.message || e)}`, done })
+        }
+      }
+      return json(res, 200, { ok: true, done, freedMB: Math.round(freed * 10) / 10 })
+    }
+
+    // 按「单个模型 / 单个版本」删除:只接受位于已识别模型目录之下的绝对路径
+    if (name === 'cache/delete' && req.method === 'POST') {
+      const raw = await readBody(req)
+      let body = {}
+      try { body = JSON.parse(raw) } catch { return json(res, 400, { ok: false, error: '无效 JSON' }) }
+      const wanted = Array.isArray(body.paths) ? body.paths.map(String) : []
+      if (!wanted.length) return json(res, 400, { ok: false, error: '没有选中可删除的项' })
+      let items = []
+      try { items = cacheItems() } catch (e) { return json(res, 500, { ok: false, error: String(e) }) }
+      const roots = items.map((it) => path.resolve(it.dir).toLowerCase() + path.sep)
+      const inside = (p) => {
+        const q = path.resolve(p).toLowerCase()
+        return roots.some((r) => q.startsWith(r))
+      }
+      const done = []
+      let freed = 0
+      for (const p of wanted) {
+        const abs = path.resolve(p)
+        if (!inside(abs)) return json(res, 400, { ok: false, error: '路径不在模型目录内,已拒绝: ' + p, done })
+        let st
+        try { st = lstatSync(abs) } catch { continue }
+        if (st.isSymbolicLink()) return json(res, 400, { ok: false, error: '拒绝删除链接(可能是目录联接): ' + p, done })
+        const sizeMB = st.isDirectory() ? dirSizeMB(abs) : Math.round(st.size / 1048576 * 10) / 10
+        try {
+          rmSync(abs, { recursive: true, force: true })
+          done.push({ path: abs, sizeMB })
+          freed += sizeMB
+        } catch (e) {
+          return json(res, 500, { ok: false, error: `删除失败: ${String((e && e.message) || e)}`, done })
         }
       }
       return json(res, 200, { ok: true, done, freedMB: Math.round(freed * 10) / 10 })
@@ -1666,6 +1781,97 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
     }
 
     // 安装位置:GET 读取,POST 保存(禁止 C 盘)
+    // ---- Python 环境(venv)管理:列出来 / 切过去 / 删掉 ----
+    // 一个 venv 就是一个「版本的依赖」,互相独立;这里把它们当条目管理。
+    function scanEnvs() {
+      const cfg = readSetupCfg(SETUP_HOME)
+      const ws = String(readUiSettings().workspaceDir || '').trim()
+      const cands = []
+      if (cfg.envDir) cands.push(cfg.envDir)
+      if (ws) cands.push(path.join(ws, '_venv'))
+      if (PLUGIN_DIR) cands.push(path.join(PLUGIN_DIR, '_venv'))
+      for (const drive of ['C:\\', 'D:\\', 'E:\\', 'F:\\', 'G:\\']) {
+        try {
+          for (const n of readdirSync(drive)) {
+            if (/^dsh-manga-env/i.test(n)) cands.push(path.join(drive, n))
+          }
+        } catch (e) { /* 无此盘 */ }
+      }
+      const out = []
+      const seen = new Set()
+      const activeDir = cfg.envDir ? path.resolve(cfg.envDir).toLowerCase() : ''
+      for (const dir of cands) {
+        const abs = path.resolve(dir)
+        const key = abs.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        try { if (!statSync(abs).isDirectory()) continue } catch (e) { continue }
+        const base = readVenvBase(abs)
+        if (!base) continue
+        const py = process.platform === 'win32'
+          ? path.join(abs, 'Scripts', 'python.exe')
+          : path.join(abs, 'bin', 'python')
+        const hasPy = existsSync(py)
+        let sizeMB = 0
+        try { sizeMB = dirSizeMB(abs) } catch (e) { sizeMB = -1 }
+        const isWsVen = ws ? key === path.resolve(path.join(ws, '_venv')).toLowerCase() : false
+        out.push({
+          dir: abs, python: hasPy ? py : '', version: base.version,
+          majorMinor: base.majorMinor, baseHome: base.home,
+          sizeMB, active: key === activeDir, workspace: isWsVen,
+          deletable: key !== activeDir && !isWsVen && hasPy,
+        })
+      }
+      out.sort((a, b) => (Number(b.active) - Number(a.active)) || (b.sizeMB - a.sizeMB))
+      return { active: cfg.envDir || '', envs: out }
+    }
+
+    if (name === 'env/list') {
+      try { return json(res, 200, { ok: true, ...scanEnvs() }) }
+      catch (e) { return json(res, 500, { ok: false, error: String(e) }) }
+    }
+
+    if (name === 'env/use' && req.method === 'POST') {
+      const raw = await readBody(req)
+      let body = {}
+      try { body = JSON.parse(raw || '{}') } catch {}
+      const dir = String(body.dir || '').trim()
+      if (!dir) return json(res, 400, { ok: false, error: '缺少目录' })
+      const abs = path.resolve(dir)
+      const py = process.platform === 'win32' ? path.join(abs, 'Scripts', 'python.exe') : path.join(abs, 'bin', 'python')
+      if (!existsSync(py)) return json(res, 400, { ok: false, error: '这个目录里没有 python.exe' })
+      writeSetupCfg(SETUP_HOME, { envDir: abs, pythonPath: py })
+      _PY_CACHE.clear()
+      _DEPS_CACHE.clear()
+      return json(res, 200, { ok: true, envDir: abs, pythonPath: py })
+    }
+
+    if (name === 'env/delete' && req.method === 'POST') {
+      const raw = await readBody(req)
+      let body = {}
+      try { body = JSON.parse(raw || '{}') } catch {}
+      const dir = String(body.dir || '').trim()
+      if (!dir) return json(res, 400, { ok: false, error: '缺少目录' })
+      const abs = path.resolve(dir)
+      const info = scanEnvs()
+      const hit = info.envs.find((e) => e.dir.toLowerCase() === abs.toLowerCase())
+      if (!hit) return json(res, 400, { ok: false, error: '没有这个环境' })
+      if (!hit.deletable) {
+        return json(res, 400, {
+          ok: false,
+          error: hit.active ? '这个环境正在使用中,先切到别的环境再删'
+            : '工作区的 _venv 是默认环境,不支持在这里删除',
+        })
+      }
+      let freed = hit.sizeMB
+      try { rmSync(abs, { recursive: true, force: true }) } catch (e) {
+        return json(res, 500, { ok: false, error: '删除失败: ' + String((e && e.message) || e) })
+      }
+      _PY_CACHE.clear()
+      _DEPS_CACHE.clear()
+      return json(res, 200, { ok: true, freedMB: freed })
+    }
+
     if (name === 'setup/env') {
       if (req.method === 'POST') {
         const raw = await readBody(req)
@@ -1742,18 +1948,37 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       try { body = JSON.parse(raw || '{}') } catch {}
       const tier = ['base', 'ocr', 'gpu'].includes(body.tier) ? body.tier : 'base'
       const id = 's' + Date.now().toString(36)
+      const logDir = path.join(os.homedir(), '.manga-workflow')
+      const logFile = path.join(logDir, 'install-' + tier + '-' + Date.now() + '.log')
+      try { mkdirSync(logDir, { recursive: true }) } catch (e) { /* 已存在 */ }
+      const stateFile = path.join(logDir, 'install-state.json')
+      const writeState = (patch) => {
+        try {
+          const cur = (() => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return {} } })()
+          writeFileSync(stateFile, JSON.stringify({ ...cur, ...patch }, null, 2), 'utf8')
+        } catch (e) { /* 写不了就算了 */ }
+      }
+      writeState({ id, tier, started: Date.now(), status: 'running', logFile, code: null })
       const job = { id, step: 'setup:' + tier, folder: '', status: 'running', code: null,
-                    log: '准备中…\n', started: Date.now() }
+                    log: '准备中…\n', started: Date.now(), logFile }
       jobs.set(id, job)
-      installDeps(tier, (t) => { job.log += t })
+      installDeps(tier, (t) => {
+        job.log += t
+        try { appendFileSync(logFile, t) } catch (e) { /* 忽略 */ }
+      })
         .then((r) => {
           job.status = 'done'
           job.code = r.code
           job.log += '\n' + (r.out || '') + (r.err || '')
           job.log += r.code === 0 ? '\n[完成] 依赖已安装,请点「重新检测」\n' : '\n[失败] 请查看上面的错误\n'
+          writeState({ status: r.code === 0 ? 'done' : 'failed', code: r.code, ended: Date.now() })
         })
-        .catch((e) => { job.status = 'error'; job.log += '\n' + String((e && e.message) || e) })
-      return json(res, 200, { ok: true, jobId: id, tier })
+        .catch((e) => {
+          job.status = 'error'
+          job.log += '\n' + String((e && e.message) || e)
+          writeState({ status: 'error', ended: Date.now() })
+        })
+      return json(res, 200, { ok: true, jobId: id, tier, logFile })
     }
 
   // ---------- 文字翻译引擎配置(双端共享 ~/.manga-workflow/trans.json) ----------
@@ -2618,6 +2843,51 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         id: job.id, step: job.step, status: job.status, code: job.code,
         log: job.log.length > 200000 ? job.log.slice(-200000) : job.log,
       })
+    }
+
+    // 面板被切走/刷新后回来时,用它找回还在跑的后台任务(装依赖等)
+    if (name === 'job/active') {
+      let found = null
+      for (const j of jobs.values()) {
+        if (j.status === 'running' && String(j.step || '').startsWith('setup:')) {
+          if (!found || j.started > found.started) found = j
+        }
+      }
+      if (found) {
+        return json(res, 200, {
+          ok: true,
+          job: {
+            id: found.id, step: found.step, tier: String(found.step).split(':')[1] || '',
+            status: found.status, started: found.started, interrupted: false,
+            logFile: found.logFile || '',
+            log: found.log.length > 200000 ? found.log.slice(-200000) : found.log,
+          },
+        })
+      }
+      // 内存里没有 → 看磁盘上的记录:上次安装是不是被 DSH 重启打断了
+      const stateFile = path.join(os.homedir(), '.manga-workflow', 'install-state.json')
+      let st = null
+      try { st = JSON.parse(readFileSync(stateFile, 'utf8')) } catch (e) { st = null }
+      if (st && st.status === 'running' && Date.now() - Number(st.started || 0) < 24 * 3600 * 1000) {
+        let tail = ''
+        try {
+          const txt = readFileSync(String(st.logFile || ''), 'utf8')
+          tail = txt.length > 8000 ? txt.slice(-8000) : txt
+        } catch (e) { tail = '' }
+        try {
+          writeFileSync(stateFile, JSON.stringify({ ...st, status: 'reported', reported: Date.now() }, null, 2), 'utf8')
+        } catch (e) { /* 忽略 */ }
+        return json(res, 200, {
+          ok: true,
+          job: {
+            id: String(st.id || ''), step: 'setup:' + String(st.tier || 'base'), tier: String(st.tier || 'base'),
+            status: 'error', code: -1, started: Number(st.started || 0), interrupted: true,
+            logFile: String(st.logFile || ''),
+            log: tail + '\n[中断] 上次安装没跑完(通常是安装时关掉/重启了 DSH)。日志文件:' + String(st.logFile || '') + '\n请再点一次安装。\n',
+          },
+        })
+      }
+      return json(res, 200, { ok: true, job: null })
     }
 
     return json(res, 404, { error: '未知接口' })

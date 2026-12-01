@@ -4,3 +4,10 @@ torch>=2.0
 torchvision>=0.15
 manga-ocr>=0.1.9
 easyocr>=1.7
+
+# easyocr 依赖 scikit-image;0.26.0 的 Windows 安装包只做到 Python 3.14,
+# 3.15 上会退回去源码编译(没有 MSVC 就失败),所以 3.15 起钉到有 cp315 安装包的 0.27.0rc1。
+scikit-image==0.27.0rc1; python_version >= "3.15"
+
+# manga-ocr 0.1.16 是按 transformers 4.x 写的,5.x 改了 API,这里限个上界。
+transformers>=4.45.0,<5

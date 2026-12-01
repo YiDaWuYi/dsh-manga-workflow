@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.4';
+  const APP_VERSION = 'V1.16.12';
 
     const React = require('react');
     const h = React.createElement;
@@ -1077,8 +1077,7 @@ window.__ModuleLoader__.load({
     /* ---------- 缓存 / 模型管理 ---------- */
     function CachePanel() {
       const [items, setItems] = React.useState([]);
-      const [pick, setPick] = React.useState({});
-      const [msg, setMsg] = React.useState('');
+      const [pick, setPick] = React.useState({});      const [msg, setMsg] = React.useState('');
       const [busy, setBusy] = React.useState(false);
 
       const load = async () => {
@@ -1106,13 +1105,13 @@ window.__ModuleLoader__.load({
         setBusy(false);
       };
       const delModels = async () => {
-        const keys = models.filter((it) => pick[it.key]).map((it) => it.key);
-        if (!keys.length) { setMsg('请先勾选要删除的模型'); return; }
-        if (!window.confirm('确定删除选中的模型?下次使用会自动重新下载(可能很慢/需要网络)。')) return;
+        const paths = Object.keys(pick).filter((k) => pick[k]);
+        if (!paths.length) { setMsg('请先勾选要删除的模型或版本'); return; }
+        if (!window.confirm(`确定删除选中的 ${paths.length} 项?下次使用会自动重新下载(可能很慢/需要网络)。`)) return;
         setBusy(true);
         try {
-          const r = await api('/cache/clear-models', { keys });
-          setMsg(`已删除模型,释放 ${r.freedMB} MB`);
+          const r = await api('/cache/delete', { paths });
+          setMsg(`已删除 ${r.done.length} 项,释放 ${r.freedMB} MB`);
           setPick({});
           await load();
         } catch (e) { setMsg('删除失败:' + String(e.message || e)); }
@@ -1120,13 +1119,22 @@ window.__ModuleLoader__.load({
       };
 
       const rowOf = (it) => h('div', { key: it.key, style: { ...S.row, marginBottom: '2px' } },
-        it.kind === 'model'
-          ? h('input', { type: 'checkbox', checked: !!pick[it.key], onChange: (e) => setPick((p) => ({ ...p, [it.key]: e.target.checked })) })
-          : h('span', { style: { width: '13px' } }),
+        h('span', { style: { width: '13px' } }),
         h('span', { style: { fontSize: '11px' } }, it.label),
         h('span', { style: { ...S.muted, fontSize: '11px' } }, ` ${it.sizeMB} MB`),
         h('span', { style: { ...S.muted, fontSize: '10px', opacity: 0.7, marginLeft: 'auto', maxWidth: '45%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: it.dir }, it.dir),
       );
+
+      // 模型下面列出可单独删除的「模型 / 版本」条目(来自宿主 cacheItems().children)
+      const unitRows = (it) => (it.children || []).map((c) => h('div', { key: it.key + '|' + c.path, style: { ...S.row, marginBottom: '1px', marginLeft: '16px' } },
+        h('input', { type: 'checkbox', checked: !!pick[c.path], onChange: (e) => setPick((p) => ({ ...p, [c.path]: e.target.checked })) }),
+        h('span', { style: { fontSize: '11px' } }, c.name),
+        h('span', { style: { ...S.muted, fontSize: '11px' } }, ` ${c.sizeMB} MB`),
+        h('span', { style: { ...S.muted, fontSize: '9px', opacity: 0.55, marginLeft: 'auto', maxWidth: '38%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.path }, c.path),
+      ));
+
+      const allPaths = models.reduce((a, it) => a.concat((it.children || []).map((c) => c.path)), []);
+      const pickedCount = allPaths.filter((p) => pick[p]).length;
 
       return h('div', { style: { ...S.box, marginTop: '10px' } },
         h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, `缓存与模型(共 ${totalMB} MB)`),
@@ -1137,12 +1145,64 @@ window.__ModuleLoader__.load({
         h('div', { style: S.row },
           h('button', { type: 'button', style: S.btn, disabled: busy || !caches.length, onClick: clearCaches }, '清理缓存'),
         ),
-        h('div', { style: { fontWeight: 600, fontSize: '11px', marginTop: '6px' } }, '模型(勾选后可删除)'),
-        models.length ? models.map(rowOf) : h('div', { style: { ...S.muted, fontSize: '11px' } }, '(未检测到模型)'),
+        h('div', { style: { fontWeight: 600, fontSize: '11px', marginTop: '6px' } }, '模型(可单独删除某个模型或版本)'),
+        models.length
+          ? models.map((it) => h('div', { key: 'blk-' + it.key }, rowOf(it), unitRows(it)))
+          : h('div', { style: { ...S.muted, fontSize: '11px' } }, '(未检测到模型)'),
         h('div', { style: S.row },
-          h('button', { type: 'button', style: S.btnDanger, disabled: busy || !models.length, onClick: delModels }, '删除选中模型'),
+          h('button', { type: 'button', style: S.btnDanger, disabled: busy || !pickedCount, onClick: delModels }, `删除选中(${pickedCount})`),
+          h('button', { type: 'button', style: S.btn, disabled: busy || !allPaths.length, onClick: () => { const n2 = {}; allPaths.forEach((p) => { n2[p] = true }); setPick(n2); } }, '全选'),
+          h('button', { type: 'button', style: S.btn, disabled: busy || !pickedCount, onClick: () => setPick({}) }, '清空勾选'),
           h('button', { type: 'button', style: S.btn, disabled: busy, onClick: load }, '刷新'),
         ),
+        msg ? h('div', { style: { fontSize: '11px', marginTop: '2px' } }, msg) : null,
+      );
+    }
+
+    // 列出本机的 Python 环境(每个环境的依赖独立),用来切换/删除
+    function EnvList({ onChange }) {
+      const [list, setList] = React.useState(null);
+      const [busy, setBusy] = React.useState(false);
+      const [msg, setMsg] = React.useState('');
+      const load = async () => {
+        try { const d = await api('/env/list'); setList(d); }
+        catch (e) { setMsg('读取失败:' + String(e.message || e)); }
+      };
+      React.useEffect(() => { load(); }, []);
+      const useEnv = async (dir) => {
+        setBusy(true);
+        try {
+          await api('/env/use', { dir });
+          await load();
+          if (onChange) await onChange();
+          setMsg('已切换到这个环境');
+        } catch (e) { setMsg('切换失败:' + String(e.message || e)); }
+        setBusy(false);
+      };
+      const delEnv = async (dir) => {
+        if (!window.confirm('确定删除这个环境?\n' + dir + '\n里面的依赖会一起删除,下次要重新装。')) return;
+        setBusy(true);
+        try {
+          const r = await api('/env/delete', { dir });
+          await load();
+          if (onChange) await onChange();
+          setMsg('已删除,释放 ' + r.freedMB + ' MB');
+        } catch (e) { setMsg('删除失败:' + String(e.message || e)); }
+        setBusy(false);
+      };
+      const envs = (list && list.envs) || [];
+      return h('div', { style: { marginTop: '4px', marginBottom: '4px' } },
+        h('div', { style: { ...S.muted, fontSize: '11px' } }, 'Python 环境(每个环境的依赖互相独立,可切换/删除)'),
+        envs.length ? envs.map((e) => h('div', { key: e.dir, style: { ...S.row, marginBottom: '2px' } },
+          h('span', { style: { fontSize: '11px', minWidth: '50px', color: e.active ? '#7bd88f' : 'inherit' } }, e.version || '?'),
+          h('span', { style: { ...S.muted, fontSize: '10px' } }, e.active ? '● 在用' : '○ 未用'),
+          h('span', { style: { ...S.muted, fontSize: '11px' } }, ` ${e.sizeMB} MB`),
+          h('span', { style: { ...S.muted, fontSize: '10px', opacity: 0.7, maxWidth: '38%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: e.dir }, e.dir),
+          e.active ? null : h('button', { type: 'button', style: S.btn, disabled: busy, onClick: () => useEnv(e.dir) }, '切换'),
+          h('button', { type: 'button', style: S.btnDanger, disabled: busy || !e.deletable,
+            title: e.deletable ? '' : (e.active ? '正在使用,先切换再删' : '工作区默认环境,不支持删除'),
+            onClick: () => delEnv(e.dir) }, '删除'),
+        )) : h('div', { style: { ...S.muted, fontSize: '11px' } }, '(未检测到环境)'),
         msg ? h('div', { style: { fontSize: '11px', marginTop: '2px' } }, msg) : null,
       );
     }
@@ -1176,6 +1236,8 @@ window.__ModuleLoader__.load({
       const [setup, setSetup] = React.useState(null);
       // Python 候选列表(设置页下拉框用);null=还没取到
       const [pyList, setPyList] = React.useState(null);
+      const [checking, setChecking] = React.useState(false);
+      const [checkedAt, setCheckedAt] = React.useState('');
       const [setupLog, setSetupLog] = React.useState('');
       const [setupBusy, setSetupBusy] = React.useState('');
       const [cost, setCost] = React.useState(null);
@@ -1244,6 +1306,7 @@ window.__ModuleLoader__.load({
       }
 
       async function refreshSetup() {
+        setChecking(true);
         try {
           const d = await api('/setup/status');
           setSetup(d);
@@ -1251,8 +1314,11 @@ window.__ModuleLoader__.load({
             const l = await api('/python/list');
             setPyList(l);
           } catch (e2) { /* 列表失败不影响主状态 */ }
+          setCheckedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
         } catch (e) {
           setSetup({ error: String(e.message || e) });
+        } finally {
+          setChecking(false);
         }
       }
 
@@ -1274,19 +1340,7 @@ window.__ModuleLoader__.load({
         setSetupLog('准备安装 ' + tier + ' 依赖…\n');
         try {
           const { jobId } = await api('/setup/install', { tier });
-          let last = '';
-          for (;;) {
-            await new Promise((r) => setTimeout(r, 1200));
-            const j = await api('/job?id=' + encodeURIComponent(jobId));
-            if (j.log && j.log !== last) {
-              last = j.log;
-              setSetupLog(j.log);
-            }
-            if (j.status !== 'running') {
-              setSetupLog((j.log || '') + (j.code === 0 ? '\n[完成]' : '\n[失败] 退出码 ' + j.code));
-              break;
-            }
-          }
+          await setupJobPoll(jobId);
           await refreshSetup();
         } catch (e) {
           setSetupLog('安装失败:' + String(e.message || e));
@@ -1295,9 +1349,46 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /** 轮询后台任务,直到跑完。安装依赖时面板被切走也不影响(进程在后台跑)。 */
+      async function setupJobPoll(jobId) {
+        let last = '';
+        for (;;) {
+          await new Promise((r) => setTimeout(r, 1200));
+          const j = await api('/job?id=' + encodeURIComponent(jobId));
+          if (j.log && j.log !== last) {
+            last = j.log;
+            setSetupLog(j.log);
+          }
+          if (j.status !== 'running') {
+            setSetupLog((j.log || '') + (j.code === 0 ? '\n[完成]' : '\n[失败] 退出码 ' + j.code));
+            break;
+          }
+        }
+      }
+
+      /** 切走再回来 / 刷新页面:把还在跑的后台安装任务接回来继续显示。 */
+      async function resumeSetupJob() {
+        try {
+          const r = await api('/job/active');
+          if (!r || !r.job) return;
+          if (r.job.interrupted) {
+            setSetupLog(r.job.log || '');
+            setMsg('上次安装没跑完,日志已显示在下面');
+            return;
+          }
+          setSetupBusy(r.job.tier || 'base');
+          setSetupLog(r.job.log || '');
+          await setupJobPoll(r.job.id);
+          await refreshSetup();
+        } catch (e) { /* 没有后台任务就算了 */ } finally {
+          setSetupBusy('');
+        }
+      }
+
       React.useEffect(() => {
         refreshSetup();
         refreshTrans();
+        resumeSetupJob();
       }, []);
 
       React.useEffect(() => {
@@ -1820,6 +1911,7 @@ h('div', { style: S.row },
                         : null,
                     );
                   })(),
+                  h(EnvList, { onChange: refreshSetup }),
                   h('div', { style: S.row },
                     h('span', { style: { ...S.muted, width: '64px' } }, 'Python'),
                     h('span', { style: { fontSize: '11px', wordBreak: 'break-all' } },
@@ -1888,7 +1980,13 @@ h('div', { style: S.row },
                     })(),
                   ),
                   h('div', { style: { ...S.row, marginTop: '6px' } },
-                    h('button', { type: 'button', style: S.btn, onClick: refreshSetup }, '重新检测'),
+                    h('button', {
+                      type: 'button', style: S.btn, disabled: checking, onClick: refreshSetup,
+                    }, checking ? '检测中…' : '重新检测'),
+                    checkedAt
+                      ? h('span', { style: { ...S.muted, fontSize: '11px', marginLeft: '6px' } },
+                          '已刷新 ' + checkedAt)
+                      : null,
                     (function () {
                       const ok = !!(setup.env && setup.env.valid);
                       const hint = ok ? undefined : '请先在「安装位置」选择非 C 盘目录';
