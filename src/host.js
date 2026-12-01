@@ -265,9 +265,83 @@ async function probePythonAsync(cmd) {
   return null
 }
 
-function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg }) {
+// 系统级发现:解决「装了 Python,但没勾 Add to PATH / 没装 py 启动器」导致检测不到的情况。
+// 3.14+ 的 Python Install Manager 把运行时放在 %LOCALAPPDATA%\Python\pythoncore-3.15-64\,
+// 这种路径既不在 PATH 里,老版本的 py 启动器也不会列出,所以要把注册表与常见目录都扫一遍。
+let _DISCOVERED_PY = { at: 0, list: [] }
+const DISCOVER_TTL_MS = 60 * 1000
+
+function discoverInstalledPythons(force) {
+  const now = Date.now()
+  if (!force && _DISCOVERED_PY.list.length && now - _DISCOVERED_PY.at < DISCOVER_TTL_MS) {
+    return _DISCOVERED_PY.list
+  }
   const out = []
-  const add = (p, source) => { if (p) out.push({ path: p, source }) }
+  const seen = new Set()
+  const push = (p, source) => {
+    let v = String(p || '').trim().replace(/^["']|["']$/g, '')
+    if (!v || !/pythonw?\.exe$/i.test(v)) return
+    if (!/^[A-Za-z]:[\\/]/.test(v)) return
+    v = v.replace(/\//g, '\\')
+    const k = v.toLowerCase()
+    if (seen.has(k)) return
+    seen.add(k)
+    out.push({ path: v, source })
+  }
+  if (process.platform === 'win32') {
+    // ① py 启动器:py -0p 会列出所有已登记版本,每行末尾就是完整路径
+    try {
+      const txt = execFileSync('py', ['-0p'],
+        { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+      for (const line of String(txt).split(/\r?\n/)) {
+        const m = /([A-Za-z]:\\[^\r\n]*?pythonw?\.exe)\s*$/i.exec(line.trim())
+        if (m) push(m[1], 'py 启动器')
+      }
+    } catch (e) { /* 没装 py 启动器 */ }
+    // ② 注册表(PEP 514):python.org 安装器与部分 pymanager 安装都会写这里
+    for (const root of ['HKCU\\Software\\Python\\PythonCore',
+      'HKLM\\Software\\Python\\PythonCore',
+      'HKLM\\Software\\WOW6432Node\\Python\\PythonCore']) {
+      try {
+        const txt = execFileSync('reg', ['query', root, '/s', '/v', 'ExecutablePath'],
+          { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+        for (const line of String(txt).split(/\r?\n/)) {
+          const m = /ExecutablePath\s+REG_\w+\s+(.+?)\s*$/i.exec(line)
+          if (m) push(m[1], '注册表')
+        }
+      } catch (e) { /* 没有这个键 */ }
+    }
+    // ③ 常见安装目录(含 pythoncore-3.x-64 / Python313 这类布局)
+    const bases = [process.env.LOCALAPPDATA, process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)']]
+    for (const base of bases) {
+      if (!base) continue
+      for (const sub of ['Programs\\Python', 'Python']) {
+        const dir = path.join(base, sub)
+        let names = []
+        try { names = readdirSync(dir) } catch (e) { continue }
+        for (const name of names) {
+          if (!/^python(core-)?3/i.test(name)) continue
+          const exe = path.join(dir, name, 'python.exe')
+          if (existsSync(exe)) push(exe, '系统已安装')
+        }
+      }
+      // pymanager 的入口目录(bin\python.exe 是个转发器)
+      const shim = path.join(base, 'Python', 'bin', 'python.exe')
+      if (existsSync(shim)) push(shim, '系统已安装')
+    }
+  }
+  _DISCOVERED_PY = { at: now, list: out }
+  return out
+}
+
+function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg, refresh }) {
+  const out = []
+  const add = (p, source) => {
+    if (!p) return
+    const k = String(p).toLowerCase()
+    if (out.some((o) => String(o.path).toLowerCase() === k)) return
+    out.push({ path: p, source })
+  }
   add(pythonPath, '插件配置')
   add(process.env.DSH_MANGA_PYTHON, '环境变量 DSH_MANGA_PYTHON')
   const envDir = String(envDirArg || '').trim()
@@ -281,10 +355,27 @@ function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg }) {
     add(path.join(pluginDir, '..', '..', '_venv', 'Scripts', 'python.exe'), '相邻 _venv')
     add(path.join(pluginDir, '..', '_venv', 'Scripts', 'python.exe'), '相邻 _venv')
   }
+  // 系统里已装的 Python(绝对路径)排在裸命令前面:裸 python 可能只是商店存根
+  for (const c of discoverInstalledPythons(refresh)) add(c.path, c.source)
   add('python', '系统 PATH')
   add('python3', '系统 PATH')
   add('py', '系统 PATH')
   return out
+}
+
+/** 针对检测结果给一句人话提示:3.14/3.15 太新,部分依赖(尤其跟 torch 走的 OCR/去字)可能还没出 wheel。 */
+function pythonNoteFor(py) {
+  if (!py || !py.ok) {
+    return '未检测到 Python 3.9+。如果已经装了:重装时勾选 Add to PATH,或在上面「安装位置」里选中 python.exe 所在目录'
+  }
+  const min = Number(String(py.version || '').split('.')[1] || 0)
+  if (min >= 15) {
+    return `检测到 Python ${py.version}(很新)。PyMuPDF 要 2.0+、torch 要 2.15+ 才有 3.15 的安装包;若 pip 提示找不到可用版本,说明依赖还没跟上,换 3.12 或 3.13 最省事`
+  }
+  if (min >= 14) {
+    return `检测到 Python ${py.version}(较新)。个别依赖要最新版本才有安装包;装依赖报错就换 3.12 或 3.13`
+  }
+  return ''
 }
 
 function isCommandName(p) {
@@ -300,7 +391,7 @@ export function resolveRuntime({ pythonPath, scriptsDir, toolScriptsDir, config,
   if (!py) {
     py = { path: cfg.pythonPath || 'python', version: '', source: '未找到', ok: false }
     for (const c of pythonCandidates({
-      pythonPath: cfg.pythonPath || pythonPath, pluginDir, envDir: cfg.envDir,
+      pythonPath: cfg.pythonPath || pythonPath, pluginDir, envDir: cfg.envDir, refresh: !!refresh,
     })) {
       if (!isCommandName(c.path) && !existsSync(c.path)) continue
       if (existsSync(c.path) || isCommandName(c.path)) {
@@ -330,7 +421,7 @@ export async function resolveRuntimeAsync({ pythonPath, scriptsDir, toolScriptsD
   if (!py) {
     py = { path: cfg.pythonPath || 'python', version: '', source: '未找到', ok: false }
     for (const c of pythonCandidates({
-      pythonPath: cfg.pythonPath || pythonPath, pluginDir, envDir: cfg.envDir,
+      pythonPath: cfg.pythonPath || pythonPath, pluginDir, envDir: cfg.envDir, refresh: !!refresh,
     })) {
       if (!isCommandName(c.path) && !existsSync(c.path)) continue
       if (existsSync(c.path) || isCommandName(c.path)) {
@@ -1451,6 +1542,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         : ''
       return json(res, 200, {
         python: py,
+        pythonNote: pythonNoteFor(py),
         scripts: { dir: scriptsDir, source: _rt0.scripts.source, missing },
         deps,
         missingCount: deps.filter((d) => !d.ok).length,

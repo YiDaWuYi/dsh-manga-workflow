@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.1';
+  const APP_VERSION = 'V1.16.2';
 
     const React = require('react');
     const h = React.createElement;
@@ -1791,6 +1791,10 @@ h('div', { style: S.row },
                       : h('span', { style: { color: '#ff8080', fontSize: '11px' } },
                           '未检测到 Python 3.9+ —— 请先安装 Python(安装时勾选 Add to PATH),或装好后点「重新检测」'),
                   ),
+                  setup.pythonNote
+                    ? h('div', { style: { ...S.muted, fontSize: '10px', color: '#e0a030',
+                        marginTop: '-2px', marginBottom: '4px', wordBreak: 'break-all' } }, setup.pythonNote)
+                    : null,
                   h('div', { style: S.row },
                     h('span', { style: { ...S.muted, width: '64px' } }, '工具链'),
                     h('span', { style: { fontSize: '11px' } }, setup.scripts.source),

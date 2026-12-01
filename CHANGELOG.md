@@ -5,6 +5,30 @@
 
 > **发版规则**:版本号命名、日志格式与发版检查清单见 [RELEASING.md](./RELEASING.md)。
 
+## [1.16.2] — 2026-12-01
+
+**主题:自动发现系统里已装的 Python(含 3.15),并提示版本过新**
+
+### 新增
+
+- 自动发现系统里已装的 Python:以前只认 PATH 和 py 启动器,现在还会读 `py -0p` 的版本清单、注册表(PEP 514,含 32 位)、常见安装目录(`%LOCALAPPDATA%\Programs\Python\Python3xx`、`%LOCALAPPDATA%\Python\pythoncore-3.x-64`、`%LOCALAPPDATA%\Python\bin`、Program Files),找到的直接用绝对路径探测。
+
+### 改进
+
+- 面板 Python 那一行下面会多一句人话提示:3.15 会说明「PyMuPDF 要 2.0+、torch 要 2.15+ 才有 3.15 的安装包,若 pip 报找不到版本就换 3.12 或 3.13」(3.14 同义的轻提示);没检测到时会说明「重装时勾选 Add to PATH,或在安装位置里指定」。
+- 候选路径去重;点「重新检测」会重新扫一遍系统(60 秒缓存,其余情况不重复扫)。
+
+### 修复
+
+- 修「装了 Python 3.15 但面板显示未检测到」:3.14+ 的 Python Install Manager 把运行时放在 `%LOCALAPPDATA%\Python\pythoncore-3.15-64\`,这个位置既不在 PATH 里,老版 py 启动器也不会列出,旧逻辑扫不到;另外 `python` 若只是微软商店的存根也会探测失败,现在不会再因此误判。
+
+### 测试
+
+- 语法:`src/host.js`、`client.js` 的 `node --check` 通过。
+- 发现逻辑实测:造了 `%LOCALAPPDATA%\Programs\Python\Python315\python.exe` 与 `%LOCALAPPDATA%\Python\pythoncore-3.15-64\python.exe` 两个假目录,两条都能被识别,来源显示「系统已安装」。
+- 提示文案实测:3.15 输出「PyMuPDF 要 2.0+、torch 要 2.15+…」,3.12/3.13 不提示,找不到时输出 Add to PATH 指引。
+- 已知限制:本机沙箱里 spawn python 会返回 EPERM,真实探测结果要装机后在面板点「重新检测」确认。
+
 ## [1.16.1] — 2026-11-30
 
 **主题:面板探环境/查依赖/算成本改用异步,消除点按钮等一秒**
