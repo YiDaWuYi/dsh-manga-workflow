@@ -2,7 +2,7 @@
  * Host half of the manga workbench: serves /manga-desk/* routes used by the
  * sidebar panel and runs the local workflow scripts on request.
  */
-import { existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync, statSync, unlinkSync, copyFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, mkdirSync, statSync, unlinkSync, copyFileSync, rmSync } from 'node:fs'
 import { spawn, spawnSync, execFileSync, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { ensureProject, findProject, ensureDoneDir, listProjects, touchProject, projectsRoot, doneRoot } from './project.js'
@@ -194,7 +194,11 @@ function setupCfgFile(home) {
 function readSetupCfg(home) {
   const f = setupCfgFile(home)
   const d = (() => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return {} } })()
-  return { envDir: typeof d.envDir === 'string' ? d.envDir : '' }
+  return {
+    envDir: typeof d.envDir === 'string' ? d.envDir : '',
+    // 用户手动指定的 Python(留空=自动选);面板上的「用哪个 Python」就存这里
+    pythonPath: typeof d.pythonPath === 'string' ? d.pythonPath : '',
+  }
 }
 
 function writeSetupCfg(home, patch) {
@@ -254,14 +258,17 @@ function probePython(cmd) {
 const execFileAsync = promisify(execFile)
 const PY_VERSION_CODE = 'import sys;print("%d.%d" % sys.version_info[:2])'
 
-async function probePythonAsync(cmd) {
+async function probePythonAsync(cmd, errs) {
   try {
     const { stdout } = await execFileAsync(cmd, ['-c', PY_VERSION_CODE],
       { encoding: 'utf8', timeout: 20000, windowsHide: true })
     const out = String(stdout || '').trim()
     const [maj, min] = out.split('.').map(Number)
     if (maj === 3 && min >= 9) return { path: cmd, version: out }
-  } catch (e) { /* 不可用 */ }
+    if (errs) errs.push('版本不符: ' + (out || '(空输出)'))
+  } catch (e) {
+    if (errs) errs.push(String((e && (e.code || e.message)) || e))
+  }
   return null
 }
 
@@ -299,11 +306,17 @@ function discoverInstalledPythons(force) {
       }
     } catch (e) { /* 没装 py 启动器 */ }
     // ② 注册表(PEP 514):python.org 安装器与部分 pymanager 安装都会写这里
+    // reg 不在 PATH 时(DSH 进程的 PATH 可能被裁剪)改用 System32 下的绝对路径
+    const sysRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+    const regExe = (() => {
+      const abs = path.join(sysRoot, 'System32', 'reg.exe')
+      return existsSync(abs) ? abs : 'reg'
+    })()
     for (const root of ['HKCU\\Software\\Python\\PythonCore',
       'HKLM\\Software\\Python\\PythonCore',
       'HKLM\\Software\\WOW6432Node\\Python\\PythonCore']) {
       try {
-        const txt = execFileSync('reg', ['query', root, '/s', '/v', 'ExecutablePath'],
+        const txt = execFileSync(regExe, ['query', root, '/s', '/v', 'ExecutablePath'],
           { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
         for (const line of String(txt).split(/\r?\n/)) {
           const m = /ExecutablePath\s+REG_\w+\s+(.+?)\s*$/i.exec(line)
@@ -312,7 +325,13 @@ function discoverInstalledPythons(force) {
       } catch (e) { /* 没有这个键 */ }
     }
     // ③ 常见安装目录(含 pythoncore-3.x-64 / Python313 这类布局)
-    const bases = [process.env.LOCALAPPDATA, process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)']]
+    // 注意:DSH 进程里的环境变量不一定齐全,拿不到就用 %USERPROFILE% / %SystemRoot% 推。
+    const home = (() => { try { return os.homedir() } catch (e) { return '' } })()
+    const bases = [
+      process.env.LOCALAPPDATA || (home ? path.join(home, 'AppData', 'Local') : ''),
+      process.env.PROGRAMFILES || 'C:\\Program Files',
+      process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)',
+    ]
     for (const base of bases) {
       if (!base) continue
       for (const sub of ['Programs\\Python', 'Python']) {
@@ -334,6 +353,25 @@ function discoverInstalledPythons(force) {
   return out
 }
 
+// 探测轨迹:写 ~/.manga-workflow/python_probe.log(只留尾部 200 条)。
+// 用户不用开面板,也能直接读这个文件定位「为什么没选中新装的 3.15」。
+const PROBE_LOG_FILE = path.join(os.homedir(), '.manga-workflow', 'python_probe.log')
+function writeProbeLog(entry) {
+  const targets = [PROBE_LOG_FILE, path.join(os.tmpdir(), 'manga-python-probe.log')]
+  for (const file of targets) {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true })
+      let lines = []
+      try { lines = readFileSync(file, 'utf8').split('\n').filter(Boolean) } catch (e) { lines = [] }
+      lines.push(JSON.stringify(entry))
+      if (lines.length > 200) lines = lines.slice(-200)
+      writeFileSync(file, lines.join('\n') + '\n', 'utf8')
+      return file
+    } catch (e) { /* 这个位置写不了,换下一个 */ }
+  }
+  return ''
+}
+
 function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg, refresh }) {
   const out = []
   const add = (p, source) => {
@@ -348,6 +386,8 @@ function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg, refresh })
   if (envDir) {
     add(path.join(envDir, 'Scripts', 'python.exe'), '安装位置')
     add(path.join(envDir, 'bin', 'python'), '安装位置')
+    // 用户直接把「安装目录」填进来时(如 ...\Python315)，python.exe 就在根上
+    add(path.join(envDir, 'python.exe'), '安装位置')
   }
   if (pluginDir) {
     add(path.join(pluginDir, '_venv', 'Scripts', 'python.exe'), '插件内置环境')
@@ -364,6 +404,18 @@ function pythonCandidates({ pythonPath, pluginDir, envDir: envDirArg, refresh })
 }
 
 /** 针对检测结果给一句人话提示:3.14/3.15 太新,部分依赖(尤其跟 torch 走的 OCR/去字)可能还没出 wheel。 */
+/**
+ * 给面板下拉框用:按版本 + 缺依赖个数给出建议等级。
+ * best=推荐 ok=能用 noDeps=缺依赖 tooNew=版本过新 bad=不支持
+ */
+export function classifyPythonOption(version, missing) {
+  const min = Number(String(version || '').split('.')[1] || 0)
+  if (!(min >= 9)) return 'bad'
+  if (min >= 15) return 'tooNew'
+  if (missing === 0) return (min >= 11 && min <= 13) ? 'best' : 'ok'
+  return 'noDeps'
+}
+
 function pythonNoteFor(py) {
   if (!py || !py.ok) {
     return '未检测到 Python 3.9+。如果已经装了:重装时勾选 Add to PATH,或在上面「安装位置」里选中 python.exe 所在目录'
@@ -380,6 +432,25 @@ function pythonNoteFor(py) {
 
 function isCommandName(p) {
   return !path.isAbsolute(p) && !p.includes('/') && !p.includes('\\')
+}
+
+/**
+ * 读 venv 的底座 Python(看 pyvenv.cfg 的 version / home)。
+ * 依赖不通用:环境是用哪个版本建的,就只能跑那个版本的包。
+ */
+export function readVenvBase(dir) {
+  const cfg = path.join(String(dir || ''), 'pyvenv.cfg')
+  let txt = ''
+  try { txt = readFileSync(cfg, 'utf8') } catch (e) { return null }
+  const pick = (k) => {
+    const m = new RegExp('^\\s*' + k + '\\s*=\\s*(.+)$', 'm').exec(txt)
+    return m ? m[1].trim() : ''
+  }
+  const raw = pick('version') || pick('version_info')
+  const home = pick('home') || pick('executable')
+  if (!raw && !home) return null
+  const mm = /^(\d+)\.(\d+)/.exec(raw)
+  return { version: raw, majorMinor: mm ? `${mm[1]}.${mm[2]}` : '', home, cfg }
 }
 
 /** 探测可用的 Python:优先插件内置 venv → 配置 → 环境变量 → 系统 PATH。 */
@@ -420,17 +491,37 @@ export async function resolveRuntimeAsync({ pythonPath, scriptsDir, toolScriptsD
   let py = refresh ? null : _PY_CACHE.get(cacheKey)
   if (!py) {
     py = { path: cfg.pythonPath || 'python', version: '', source: '未找到', ok: false }
+    const tries = []
     for (const c of pythonCandidates({
       pythonPath: cfg.pythonPath || pythonPath, pluginDir, envDir: cfg.envDir, refresh: !!refresh,
     })) {
-      if (!isCommandName(c.path) && !existsSync(c.path)) continue
+      if (!isCommandName(c.path) && !existsSync(c.path)) {
+        tries.push({ path: c.path, source: c.source, skip: 'no-file' })
+        continue
+      }
       if (existsSync(c.path) || isCommandName(c.path)) {
-        const p = await probePythonAsync(c.path)
+        const errs = []
+        const p = await probePythonAsync(c.path, errs)
+        tries.push({ path: c.path, source: c.source, ok: !!p, version: p ? p.version : '', err: p ? '' : (errs[0] || 'null') })
         if (p) {
           py = { ...p, source: c.source, ok: true }
           break
         }
       }
+    }
+    if (refresh) {
+      writeProbeLog({
+        at: new Date().toISOString(),
+        env: {
+          LOCALAPPDATA: process.env.LOCALAPPDATA || '(空)',
+          PROGRAMFILES: process.env.PROGRAMFILES || '(空)',
+          SystemRoot: process.env.SystemRoot || '(空)',
+          PATH: String(process.env.PATH || '').slice(0, 300),
+        },
+        discovered: discoverInstalledPythons(false),
+        tries,
+        chosen: { path: py.path, version: py.version, source: py.source, ok: !!py.ok },
+      })
     }
     _PY_CACHE.set(cacheKey, py)
   }
@@ -528,9 +619,11 @@ async function imageSizeOfAsync(pythonPath, file) {
 export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir, runtimeEnv, config, getDirectoryPicker, llm }) {
   const SETUP_HOME = os.homedir()
   const envDirCfg = () => readSetupCfg(SETUP_HOME).envDir
+  // 用户手动指定的 Python(设置里的下拉框);空 = 自动
+  const pythonPinCfg = () => readSetupCfg(SETUP_HOME).pythonPath
   const _rt0 = resolveRuntime({
-    pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
-    config: { ...(config || {}), envDir: envDirCfg() },
+    pythonPath: pythonPinCfg() || pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
+    config: { ...(config || {}), envDir: envDirCfg(), pythonPath: pythonPinCfg() || pythonPathCfg },
   })
   const pythonPath = _rt0.python.path
   const scriptsDir = _rt0.scripts.dir
@@ -733,8 +826,8 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
 
   function pickPython(refresh) {
     const rt = resolveRuntime({
-      pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
-      config: { ...(config || {}), envDir: envDirCfg() }, refresh,
+      pythonPath: pythonPinCfg() || pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
+      config: { ...(config || {}), envDir: envDirCfg(), pythonPath: pythonPinCfg() || pythonPathCfg }, refresh,
     })
     if (refresh) _PY_CACHE.clear()
     return rt.python
@@ -743,8 +836,8 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
   /** 异步版 pickPython(面板命中率最高的一个慢点,改完主线程不再被卡)。 */
   async function pickPythonAsync(refresh) {
     const rt = await resolveRuntimeAsync({
-      pythonPath: pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
-      config: { ...(config || {}), envDir: envDirCfg() }, refresh,
+      pythonPath: pythonPinCfg() || pythonPathCfg, scriptsDir: scriptsDirCfg, toolScriptsDir,
+      config: { ...(config || {}), envDir: envDirCfg(), pythonPath: pythonPinCfg() || pythonPathCfg }, refresh,
     })
     if (refresh) _PY_CACHE.clear()
     return rt.python
@@ -1540,6 +1633,15 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
             ? path.join(envDir, 'Scripts', 'python.exe')
             : path.join(envDir, 'bin', 'python'))
         : ''
+      // 已存在的环境是用哪个 Python 建的?和当前选中的不一致就提示换目录
+      const venvExists = envVenvPy ? existsSync(envVenvPy) : false
+      const venvBase = venvExists ? readVenvBase(envDir) : null
+      const pyMM = /^(\d+)\.(\d+)/.exec(String(py.version || ''))
+      const curMM = pyMM ? `${pyMM[1]}.${pyMM[2]}` : ''
+      const venvMismatch = !!(venvBase && venvBase.majorMinor && curMM
+        && venvBase.majorMinor !== curMM)
+      const envRoot = envDir ? path.parse(envDir).root : ''
+      const suggestEnvDir = pyMM ? path.join(envRoot || 'E:\\', 'dsh-manga-env' + pyMM[2]) : ''
       return json(res, 200, {
         python: py,
         pythonNote: pythonNoteFor(py),
@@ -1555,6 +1657,9 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
           file: setupCfgFile(SETUP_HOME),
         },
         venv: { dir: envDir || venvDir, exists: envVenvPy ? existsSync(envVenvPy) : false },
+        // 环境底座与当前选中的 Python 是否一致(依赖不通用)
+        venvBase: venvBase ? { version: venvBase.version, home: venvBase.home, mismatch: venvMismatch } : null,
+        suggestEnvDir,
         requirements: reqs,
         pluginDir: PLUGIN_DIR,
       })
@@ -1576,6 +1681,58 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       const dir = envDirCfg()
       const v = validateEnvDir(dir)
       return json(res, 200, { envDir: dir, valid: v.valid, reason: v.reason, suggestions: suggestEnvDirs() })
+    }
+
+    // 列出这台机器上探测得到的 Python(带版本/来源/依赖情况),供面板手动选择
+    if (name === 'python/list') {
+      const cands = pythonCandidates({
+        pythonPath: pythonPathCfg, pluginDir: PLUGIN_DIR, envDir: envDirCfg(), refresh: true,
+      })
+      const seen = new Set()
+      const options = []
+      for (const c of cands) {
+        if (options.length >= 6) break
+        const key = String(c.path).toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        if (!isCommandName(c.path) && !existsSync(c.path)) continue
+        const p = await probePythonAsync(c.path)
+        if (!p) continue
+        let missing = -1
+        try {
+          const deps = await checkDepsAsync(c.path)
+          missing = deps.filter((d) => !d.ok).length
+        } catch (e) { missing = -1 }
+        options.push({
+          path: c.path, source: c.source, version: p.version, missing,
+          fit: classifyPythonOption(p.version, missing),
+        })
+      }
+      const rank = { best: 0, ok: 1, noDeps: 2, tooNew: 3 }
+      options.sort((a, b) => (rank[a.fit] - rank[b.fit]) || (a.missing - b.missing))
+      const chosen = await pickPythonAsync(false)
+      return json(res, 200, {
+        ok: true, pinned: pythonPinCfg(), chosen: chosen.path, options,
+      })
+    }
+
+    // 手动指定(或取消指定)用哪个 Python
+    if (name === 'python/pick' && req.method === 'POST') {
+      const raw = await readBody(req)
+      let body = {}
+      try { body = JSON.parse(raw || '{}') } catch {}
+      const p = String(body.path || '').trim()
+      if (p && !existsSync(p) && !isCommandName(p)) {
+        return json(res, 400, { ok: false, error: '这个路径不存在' })
+      }
+      if (p) {
+        const r = await probePythonAsync(p)
+        if (!r) return json(res, 400, { ok: false, error: '这个 Python 用不了(需要 3.9 以上的完整安装)' })
+      }
+      writeSetupCfg(SETUP_HOME, { pythonPath: p })
+      _PY_CACHE.clear()
+      _DEPS_CACHE.clear()
+      return json(res, 200, { ok: true, pythonPath: p })
     }
 
     // 运行环境:一键安装依赖(base / ocr / gpu),返回 jobId 供轮询

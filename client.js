@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.2';
+  const APP_VERSION = 'V1.16.4';
 
     const React = require('react');
     const h = React.createElement;
@@ -1174,6 +1174,8 @@ window.__ModuleLoader__.load({
         }
       };
       const [setup, setSetup] = React.useState(null);
+      // Python 候选列表(设置页下拉框用);null=还没取到
+      const [pyList, setPyList] = React.useState(null);
       const [setupLog, setSetupLog] = React.useState('');
       const [setupBusy, setSetupBusy] = React.useState('');
       const [cost, setCost] = React.useState(null);
@@ -1245,8 +1247,24 @@ window.__ModuleLoader__.load({
         try {
           const d = await api('/setup/status');
           setSetup(d);
+          try {
+            const l = await api('/python/list');
+            setPyList(l);
+          } catch (e2) { /* 列表失败不影响主状态 */ }
         } catch (e) {
           setSetup({ error: String(e.message || e) });
+        }
+      }
+
+      /** 手动指定用哪个 Python(空串 = 改回自动)。 */
+      async function pickPythonPath(p) {
+        setMsg('切换中…');
+        try {
+          await api('/python/pick', { path: p });
+          await refreshSetup();
+          setMsg(p ? '已固定使用这个 Python' : '已改回自动选择');
+        } catch (e) {
+          setMsg('切换失败:' + String(e.message || e));
         }
       }
 
@@ -1779,6 +1797,27 @@ h('div', { style: S.row },
                       }, valid
                         ? '依赖会装到这里(禁止写 C 盘);已存在的环境请用「选择目录…」指定'
                         : (env.reason || '请先选择非 C 盘的安装位置')),
+                      (setup.venvBase && setup.venvBase.mismatch)
+                        ? h('div', { style: { fontSize: '10px', color: '#e0a030',
+                            marginTop: '-2px', marginBottom: '4px', wordBreak: 'break-all' } },
+                            '当前环境是用 Python ' + (setup.venvBase.version || '?') +
+                            ' 建的,和上面选中的 ' + ((setup.python && setup.python.version) || '?') +
+                            ' 不一致:依赖不通用,直接点「安装依赖」会装进旧环境。')
+                        : null,
+                      (setup.venvBase && setup.venvBase.mismatch && setup.suggestEnvDir)
+                        ? h('button', {
+                            type: 'button', style: S.btn,
+                            onClick: async () => {
+                              try {
+                                await api('/setup/env', { dir: setup.suggestEnvDir });
+                                await refreshSetup();
+                                setSetupLog('安装位置已换成:' + setup.suggestEnvDir + '(旧环境原样保留,可随时换回)');
+                              } catch (e) {
+                                setSetupLog('换目录失败:' + String(e.message || e));
+                              }
+                            },
+                          }, '换到 ' + setup.suggestEnvDir)
+                        : null,
                     );
                   })(),
                   h('div', { style: S.row },
@@ -1795,6 +1834,28 @@ h('div', { style: S.row },
                     ? h('div', { style: { ...S.muted, fontSize: '10px', color: '#e0a030',
                         marginTop: '-2px', marginBottom: '4px', wordBreak: 'break-all' } }, setup.pythonNote)
                     : null,
+                  h('div', { style: { ...S.row, marginTop: '2px' } },
+                    h('span', { style: { ...S.muted, width: '64px' } }, '用哪个'),
+                    h('select', {
+                      value: (pyList && pyList.pinned) || '',
+                      disabled: !(pyList && pyList.options && pyList.options.length),
+                      onChange: (e) => pickPythonPath(e.target.value),
+                      style: { fontSize: '11px', maxWidth: '560px',
+                        background: '#2b2b2b', color: '#ddd', border: '1px solid #444',
+                        borderRadius: '4px', padding: '2px 4px' },
+                    },
+                      h('option', { value: '' }, '自动选择(推荐)'),
+                      ((pyList && pyList.options) || []).map((o) => h('option', { value: o.path },
+                        o.version + ' · ' + o.source + ' · ' +
+                        (o.fit === 'best' ? '★推荐'
+                          : o.fit === 'tooNew' ? '⚠版本过新,依赖可能装不齐'
+                            : o.fit === 'noDeps' ? '缺 ' + o.missing + ' 个依赖'
+                              : '依赖齐全') +
+                        ' · ' + o.path)),
+                    ),
+                  ),
+                  h('div', { style: { ...S.muted, fontSize: '10px', marginTop: '-2px', marginBottom: '4px' } },
+                    '推荐 3.12 / 3.13(依赖最稳)。3.14 以上能识别,但 torch、easyocr 等可能还没有对应安装包;手动换版本后要点「重新检测」,依赖也要在新版本上重装。'),
                   h('div', { style: S.row },
                     h('span', { style: { ...S.muted, width: '64px' } }, '工具链'),
                     h('span', { style: { fontSize: '11px' } }, setup.scripts.source),

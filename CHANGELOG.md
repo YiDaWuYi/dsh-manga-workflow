@@ -5,6 +5,54 @@
 
 > **发版规则**:版本号命名、日志格式与发版检查清单见 [RELEASING.md](./RELEASING.md)。
 
+## [1.16.4] — 2026-12-01
+
+**主题:环境底座与所选 Python 不一致时提示,并可一键换目录**
+
+### 新增
+
+- 环境「底座检测」:读环境目录下 `pyvenv.cfg` 的 `version` / `home`,判断这个环境是用哪个 Python 建的。
+- 换版本时的一键补救:当环境底座与下拉框选中的 Python 不一致,面板直接写红字说明「依赖不通用,直接点安装依赖会装进旧环境」,并给一个「换到 E:\dsh-manga-env3xx」按钮,点了只改安装位置,**旧环境原样保留**,随时可换回。
+
+### 改进
+
+- 面板现在会明确区分「Python 版本」和「运行环境」两件事:版本可以随便选,但依赖只属于建环境时的那个版本。
+
+### 修复
+
+- 修「选了新 Python 再点安装依赖,东西却装进旧环境」的隐患(以前只判断环境目录里有没有 `Scripts\python.exe`,不校验底座版本)。
+
+### 测试
+
+- `node --check src/host.js`、`node --check client.js` 通过。
+- `out/_venvbase_test.mjs`:真实 `_venv` 读出 `version 3.12.14 / majorMinor 3.12 / home ...\dsh-primary-runtime\dependencies\python`;伪造的 `pyvenv.cfg`(3.15.2)读出 `3.15`;目录无 `pyvenv.cfg` 返回 null;「3.12 环境 vs 选中 3.15」判定为不一致——全部 PASS。
+
+## [1.16.3] — 2026-12-01
+
+**主题:环境变量不全时也能发现 Python;设置里可选版本并标注推荐/风险**
+
+### 新增
+
+- 探测轨迹日志:`~/.manga-workflow/python_probe.log`(写不进去时退到系统临时目录的 `manga-python-probe.log`),只留最近 200 条。每条记录这次探测时的环境变量、自动发现的路径、依次试过的每个候选(含失败原因)和最终选中项,排查「为什么没选中新装的 Python」不用再猜。
+- 「安装位置」现在也接受直接填 Python 安装目录:`<目录>\python.exe` 也算候选(以前只认 `<目录>\Scripts\python.exe`,把 `...\Python315` 填进去会匹配不上)。
+- 设置里新增「用哪个」下拉框:列出这台机器上探测到的所有 Python(版本 · 来源 · 路径),可以手动固定用某一个,也可以随时改回「自动选择(推荐)」。每项直接标注 **★推荐**(3.11–3.13 且依赖齐全)、依赖齐全、缺 N 个依赖、⚠版本过新(3.15 及以上),下面还有一行说明为什么推荐 3.12 / 3.13。
+- 固定选择存进 `~/.manga-workflow/setup.json` 的 `pythonPath` 字段;留空就恢复自动,换完点一次「重新检测」即可生效。
+
+### 改进
+
+- 自动发现不再完全依赖环境变量:读不到 `%LOCALAPPDATA%` / `%PROGRAMFILES%` 时,用 `os.homedir()` 与 `C:\Program Files` 推断;`reg.exe` 找不到时改用 `%SystemRoot%\System32\reg.exe` 绝对路径。
+
+### 修复
+
+- 修「点重新检测后仍是旧版本或未检测到」的偶发情况:候选逐个探测时会把失败原因记录下来,本次也补上了同类路径(如 `py` 启动器登记了但路径带引号、安装目录直接指向版本文件夹)。
+
+### 测试
+
+- `node --check src/host.js`、`node --check index.js`、`node --check client.js` 通过。
+- `out/_pyoption_test.mjs` 覆盖版本分级与下拉框排序:3.12/3.13/3.11 依赖齐全 → best;3.10/3.9/3.14 → ok;3.15 → tooNew;缺依赖 → noDeps;3.8 / 空 / 乱码 → bad,排序结果 first=3.12(缺 0)、last=tooNew,全部 PASS。
+- 模拟「环境变量被裁剪」的进程(删掉 `LOCALAPPDATA`/`PROGRAMFILES`、PATH 只留系统目录)调用 `resolveRuntimeAsync({ refresh: true })`:自动发现成功列出 `C:\Users\user\AppData\Local\Programs\Python\Python315\python.exe`(source「系统已安装」),轨迹日志完整写出 7 条候选记录。
+- 沙箱内 spawn 子进程会被拒(`EPERM`),真实探测仍以 DSH 进程内的结果为准。
+
 ## [1.16.2] — 2026-12-01
 
 **主题:自动发现系统里已装的 Python(含 3.15),并提示版本过新**
