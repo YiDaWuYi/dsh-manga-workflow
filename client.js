@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.36';
+  const APP_VERSION = 'V1.16.40';
 
     const React = require('react');
     const h = React.createElement;
@@ -1261,10 +1261,24 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function EraseBar({ cfg, onSave }) {
+    function EraseBar() {
+    // 这个组件放在工作区动作栏里,而 uiCfg/saveUi 属于「设置」那个组件,作用域不同。
+    // 之前直接引用它们,进工作区就报 `uiCfg is not defined`(1.16.36 的 BUG)。
+    // 改成组件自己读、自己写服务端,谁用都不依赖外部状态。
+    const [cfg, setCfg] = React.useState(null);
+    const load = () => api('/settings/ui').then((d) => setCfg(d || {})).catch(() => setCfg({}));
+    React.useEffect(() => { load(); }, []);
+    const [err, setErr] = React.useState('');
+    const onSave = (patch) => {
+      setErr('');
+      setCfg((v) => ({ ...(v || {}), ...patch }));   // 乐观更新,点击立刻变色
+      api('/settings/ui', patch)
+        .then(() => load())
+        .catch((e) => { setErr('保存失败:' + String((e && e.message) || e)); load(); });
+    };
     const cm = (cfg && cfg.coverMem) || {};
     const gm = (cfg && cfg.gpuMem) || {};
-    const remember = !(cfg && cfg.rememberErase === false);
+    const remember = cfg ? !(cfg.rememberErase === false) : true;
     const put = (patch) => { try { onSave(patch); } catch (e) { /* 忽略 */ } };
     const row = (kind, label) => {
       const cur = cm[kind] || (kind === 'plain' ? 'overlay' : 'cover');
@@ -1299,18 +1313,22 @@ window.__ModuleLoader__.load({
         '原文处理(嵌字时生效;桌面端与网页端共用这一份记忆)'),
       row('body', '正文'),
       row('plain', '拟声词'),
-      h('div', { style: { marginTop: '4px' } },
+      h('div', { style: { marginTop: '6px' } },
         h('button', {
           type: 'button',
           style: remember ? S.btnOn : S.btn,
           title: '勾选后:切换文字类型再切回来,保留该类型上次的选择',
           onClick: () => put({ rememberErase: !remember }),
         }, remember ? '记忆使用:开' : '记忆使用:关'),
-        h('span', { style: { ...S.muted, fontSize: '11px', marginLeft: '8px' } },
-          '关掉则每次切回都恢复默认(正文=覆盖,拟声=直盖)'),
       ),
+      h('div', { style: { ...S.muted, fontSize: '10px', marginTop: '2px' } },
+        '关掉则每次切回都恢复默认(正文=覆盖,拟声=直盖)'),
+      err ? h('div', { style: { fontSize: '10px', color: '#cc4444', marginTop: '2px' } }, err) : null,
     );
   }
+
+  // 发布说明里带「已知问题」的版本 = 会导致崩溃/白屏,列表里用红字标「崩溃」
+  function broken(r) { return /已知问题/.test(String((r && r.notes) || '')); }
 
   function UpdatePanel() {
       const [d, setD] = React.useState(null);
@@ -1429,7 +1447,10 @@ window.__ModuleLoader__.load({
           (d && d.releases && d.releases.length)
             ? h('div', { style: { maxHeight: '142px', overflowY: 'auto', paddingRight: '2px' } }, d.releases.map((r) => h('div', { key: r.tag, style: { ...S.row, marginLeft: '8px' } },
               h('span', { style: { fontSize: '11px', minWidth: '64px' } }, r.tag),
-              h('span', { style: { fontSize: '10px', color: r.prerelease ? '#e0a030' : '#7bd88f', minWidth: '34px' } }, r.prerelease ? '测试' : '稳定'),
+              h('span', {
+                style: { fontSize: '10px', minWidth: '34px', fontWeight: broken(r) ? 'bold' : 'normal', color: broken(r) ? '#e05252' : (r.prerelease ? '#e0a030' : '#7bd88f') },
+                title: broken(r) ? '这一版有已知问题(会导致崩溃/白屏),请装更新的版本' : '',
+              }, broken(r) ? '崩溃' : (r.prerelease ? '测试' : '稳定')),
               h('span', { style: { ...S.muted, fontSize: '10px' } }, (r.publishedAt || '').slice(0, 10)),
               h('span', { style: { ...S.muted, fontSize: '10px', marginLeft: '6px' } },
                 r.asset ? (Math.round(r.asset.size / 1024) + ' KB') : '无安装包'),
@@ -3517,7 +3538,7 @@ h('div', { style: S.row },
             }, '失败报告'),
             h('button', { type: 'button', style: S.btn, disabled: loading, title: '校对(按右侧「范围」:此页或整本)', onClick: () => run('proofread') }, '校对'),
             SEP(),
-            h(EraseBar, { cfg: uiCfg, onSave: saveUi }),
+            h(EraseBar),
             h('button', { type: 'button', style: S.btn, disabled: loading, title: '嵌字(按右侧「范围」:此页或整本)', onClick: () => run('embed') }, '嵌字'),
             h('button', {
               type: 'button',

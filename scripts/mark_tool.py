@@ -2731,7 +2731,10 @@ def _save_trans_cfg(d):
 # rememberPathWeb     : 网页端是否记住上次路径(网页端改)
 # rememberPathDesktop : 桌面端是否记住上次路径(桌面端改)
 _UI_DEFAULTS = {'sidebarEnabled': True, 'bannerEnabled': True, 'rememberPathWeb': True,
-                'rememberPathDesktop': True, 'bubbleErase': True, 'sfxErase': False}
+                'rememberPathDesktop': True, 'bubbleErase': True, 'sfxErase': False,
+                # 原文处理记忆:coverMem/gpuMem 是 dict,rememberErase 是开关。
+                # 之前没列在这里,导致桌面端选完类型/记忆也在回写时被丢掉。
+                'rememberErase': True, 'coverMem': None, 'gpuMem': None}
 
 
 def _version_cache_file():
@@ -2827,9 +2830,12 @@ def _load_ui_cfg():
         with open(_ui_cfg_file(), encoding='utf-8') as f:
             d = json.load(f)
         if isinstance(d, dict):
-            for k in _UI_DEFAULTS:
-                if isinstance(d.get(k), bool):
-                    out[k] = d[k]
+            for k, v in d.items():
+                if k == 'file':
+                    continue
+                # 布尔与对象都要认(以前只认 bool,coverMem/gpuMem 读不回来)
+                if isinstance(v, (bool, dict)):
+                    out[k] = v
     except Exception:
         pass
     return out
@@ -2845,9 +2851,12 @@ def _save_ui_cfg(patch):
     except Exception:
         raw = {}
     cur = _load_ui_cfg()
-    for k in _UI_DEFAULTS:
-        if k in patch and isinstance(patch[k], bool):
-            cur[k] = patch[k]
+    for k, v in (patch or {}).items():
+        if k == 'file':
+            continue
+        # 同样:布尔与对象都写(以前只写 bool,coverMem/gpuMem 永远存不进去)
+        if isinstance(v, (bool, dict)):
+            cur[k] = v
     merged = dict(raw)
     merged.update(cur)
     p = _ui_cfg_file()
@@ -3257,7 +3266,7 @@ def _style_preview_photo(style_id, w=54, h=30, font=''):
 
 
 # ---------------- 版本 ----------------
-APP_VERSION = 'V1.16.36'
+APP_VERSION = 'V1.16.40'
 
 # ---------------- 帮助窗口(程序内渲染,不依赖 .md 文件关联)----------------
 
@@ -4210,12 +4219,18 @@ def _show_settings(parent, book_dir=None):
                         miss = sum(1 for d in deps if isinstance(d, dict) and d.get('ok') is False)
                     elif isinstance(deps, dict):
                         miss = sum(1 for v in deps.values() if isinstance(v, dict) and v.get('ok') is False)
+            # 1.16.37:「翻译桥没起来」以前只能从别处猜,现在 setup/status 会带 bridge 字段
+            extra = ''
+            if isinstance(st, dict):
+                br = st.get('bridge')
+                if isinstance(br, dict) and not br.get('ok'):
+                    extra = ' · 翻译桥未起:%s' % str(br.get('error') or '?')[:30]
             if act:
                 ver = act.get('version') or '?'
                 if miss is None:
-                    _py_msg('当前 %s · 依赖状态读不到(重启 DSH 后再看)' % ver, '#cc7700')
+                    _py_msg('当前 %s · 依赖状态读不到(重启 DSH 后再看)%s' % (ver, extra), '#cc7700')
                 else:
-                    _py_msg('当前 %s · 缺 %s 个依赖' % (ver, miss),
+                    _py_msg('当前 %s · 缺 %s 个依赖%s' % (ver, miss, extra),
                             '#2a7a2a' if int(miss) == 0 else '#cc7700')
             else:
                 _py_msg('未找到 Python 环境', '#cc7700')

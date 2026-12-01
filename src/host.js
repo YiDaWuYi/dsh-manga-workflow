@@ -694,14 +694,23 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
   const uiSettingsFile = () => path.join(os.homedir(), '.manga-workflow', 'settings.json')
   const UI_DEFAULTS = { sidebarEnabled: true, bannerEnabled: true,
     rememberPathWeb: true, rememberPathDesktop: true, bubbleErase: true,
-    sfxErase: false, workspaceDir: '' }
+    sfxErase: false, workspaceDir: '',
+    // 原文处理记忆(桌面端与网页端共用):coverMem/gpuMem 是对象,rememberErase 是开关
+    rememberErase: true, coverMem: null, gpuMem: null }
+  // 注意:UI_DEFAULTS 里是 null/对象 的键(coverMem/gpuMem)以前会被这两个函数直接丢掉,
+  // 表现就是面板上点「直盖/抹除」毫无反应(存进去又被默认值覆盖)。这里统一按值类型放行。
+  function uiValueOk(v) {
+    if (v === null || v === undefined) return false
+    const t = typeof v
+    return t === 'boolean' || t === 'string' || t === 'number' || (t === 'object' && !Array.isArray(v))
+  }
   function readUiSettings() {
     const d = loadJson(uiSettingsFile())
     const out = { ...UI_DEFAULTS }
     if (d && typeof d === 'object') {
-      for (const k of Object.keys(UI_DEFAULTS)) {
-        if (typeof UI_DEFAULTS[k] === 'boolean' && typeof d[k] === 'boolean') out[k] = d[k]
-        if (typeof UI_DEFAULTS[k] === 'string' && typeof d[k] === 'string') out[k] = d[k]
+      for (const k of Object.keys(d)) {
+        if (k === 'file') continue
+        if (uiValueOk(d[k])) out[k] = d[k]
       }
     }
     return out
@@ -711,20 +720,17 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
     // 直接读原始对象:保留未来版本写入的未知键,避免回写时被抹掉
     const raw = loadJson(file)
     const base = (raw && typeof raw === 'object') ? { ...raw } : {}
-    const next = { ...UI_DEFAULTS }
-    for (const k of Object.keys(UI_DEFAULTS)) {
-      if (typeof UI_DEFAULTS[k] === 'boolean') {
-        if (typeof base[k] === 'boolean') next[k] = base[k]
-        if (patch && typeof patch[k] === 'boolean') next[k] = patch[k]
-      } else if (typeof UI_DEFAULTS[k] === 'string') {
-        if (typeof base[k] === 'string') next[k] = base[k]
-        if (patch && typeof patch[k] === 'string') next[k] = patch[k]
-      }
+    const next = { ...UI_DEFAULTS, ...base }
+    // 只按「值类型合法」放行,不再限定必须是 UI_DEFAULTS 里的键;
+    // 否则 coverMem/gpuMem 这种对象永远存不进去(面板点了没反应就是这个原因)。
+    for (const k of Object.keys(patch || {})) {
+      if (k === 'file') continue
+      if (uiValueOk(patch[k])) next[k] = patch[k]
     }
     const merged = { ...base, ...next }
     mkdirSync(path.dirname(file), { recursive: true })
     writeFileSync(file, JSON.stringify(merged, null, 2), 'utf8')
-    try { ensureWorkspaceGuide(next.workspaceDir) } catch (e) { /* 忽略 */ }
+    try { ensureWorkspaceGuide(String(next.workspaceDir || '')) } catch (e) { /* 忽略 */ }
     return next
   }
 
@@ -1117,6 +1123,7 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
   // ---------------- 本机 DSH 翻译桥(桌面端 → host → ctx.llm) ----------------
   const BRIDGE_FILE = path.join(os.homedir(), '.manga-workflow', 'host.json')
   let _bridge = null
+  let _bridgeError = ''
 
   function startDshBridge() {
     if (_bridge) return _bridge
@@ -1133,17 +1140,16 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
       }
       if (req.headers['x-manga-token'] !== token) return send(403, { error: 'bad token' })
       if (req.method === 'POST' && req.url && req.url.startsWith('/open-embed')) {
-        let raw = ''
-        req.on('data', (d) => { raw += d })
-        req.on('end', () => {
+        // 体检:改用 readBody(有 8MB 上限),原来手动拼接请求体没有上限
+        readBody(req).then((raw) => {
           let body = {}
-          try { body = JSON.parse(raw || '{}') } catch {}
+          try { body = JSON.parse(raw || '{}') } catch { /* 空请求体 */ }
           try {
             const f = path.join(os.homedir(), '.manga-workflow', 'pending_embed.json')
             writeFileSync(f, JSON.stringify({ folder: body.folder || '', at: new Date().toISOString() }, null, 1))
-            return send(200, { ok: true })
-          } catch (e) { return send(500, { ok: false, error: String(e) }) }
-        })
+            send(200, { ok: true })
+          } catch (e) { send(500, { ok: false, error: String(e) }) }
+        }).catch((e) => send(413, { ok: false, error: '请求体过大或读取失败: ' + String((e && e.message) || e) }))
         return
       }
       // 面板接口代理:桌面端设置页复用网页端同一套 /manga-desk/* 路由
@@ -1157,11 +1163,10 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         return
       }
       if (req.method === 'POST' && req.url && req.url.startsWith('/translate-dsh')) {
-        let raw = ''
-        req.on('data', (d) => { raw += d })
-        req.on('end', async () => {
+        // 体检:改用 readBody(有 8MB 上限)
+        readBody(req).then(async (raw) => {
           let body = {}
-          try { body = JSON.parse(raw || '{}') } catch {}
+          try { body = JSON.parse(raw || '{}') } catch { /* 空请求体 */ }
           const dir = body.folder
           if (!llmReady()) return send(503, { error: 'DSH 的 LLM 未就绪,不能翻译' })
           if (!dir || !existsSync(dir)) return send(400, { error: '文件夹不存在' })
@@ -1171,15 +1176,20 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
           } catch (e) {
             return send(500, { ok: false, error: String((e && e.message) || e) })
           }
-        })
+        }).catch((e) => send(413, { ok: false, error: '请求体过大或读取失败: ' + String((e && e.message) || e) }))
         return
       }
       send(404, { error: 'not found' })
     })
-    server.on('error', () => { /* 起不来就放弃 */ })
+    server.on('error', (e) => {
+      // 体检:端口被占用/权限不足时原来静默失败,桌面端只看到「读取环境失败」查不到原因
+      _bridgeError = String((e && (e.code || e.message)) || e)
+      _bridge = null
+    })
     server.listen(0, '127.0.0.1', () => {
       try {
         const port = server.address().port
+        _bridgeError = ''
         mkdirSync(path.dirname(BRIDGE_FILE), { recursive: true })
         writeFileSync(BRIDGE_FILE, JSON.stringify({ port, token, pid: process.pid }), 'utf8')
       } catch (e) { /* ignore */ }
@@ -2069,6 +2079,8 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         suggestEnvDir,
         requirements: reqs,
         pluginDir: PLUGIN_DIR,
+        // 本机翻译桥状态(桌面端设置页据此提示「桥没起来」的具体原因)
+        bridge: { ok: !!_bridge, error: _bridgeError },
       })
     }
 
@@ -2156,6 +2168,15 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         })
       }
       let freed = hit.sizeMB
+      // 体检:与 cache/delete 一致,拒绝删除目录联接/junction,避免删掉链接背后的真实目录
+      try {
+        const st = lstatSync(abs)
+        if (st.isSymbolicLink()) {
+          return json(res, 400, { ok: false, error: '拒绝删除链接(可能是目录联接): ' + abs })
+        }
+      } catch (e) {
+        return json(res, 400, { ok: false, error: '环境目录已不存在: ' + abs })
+      }
       try { rmSync(abs, { recursive: true, force: true }) } catch (e) {
         return json(res, 500, { ok: false, error: '删除失败: ' + String((e && e.message) || e) })
       }

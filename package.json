@@ -1,6 +1,6 @@
 {
   "name": "dsh-manga-workflow",
-  "version": "1.16.36",
+  "version": "1.16.40",
   "description": "漫画汉化工作流 / Manga translation workflow: auto box detection, local OCR (JA/KO/EN), AI translation, erase + Chinese embedding, failure report, sidebar workbench and desktop marker.",
   "type": "module",
   "license": "MIT",
