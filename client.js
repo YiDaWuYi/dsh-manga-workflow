@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-manga-workflow',
   factory(require) {
   // 版本号(发布时同步 package.json / 桌面端 mark_tool.py)
-  const APP_VERSION = 'V1.16.12';
+  const APP_VERSION = 'V1.16.16';
 
     const React = require('react');
     const h = React.createElement;
@@ -1207,6 +1207,82 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // 版本更新:读 GitHub Releases 的 prerelease 标记,区分稳定版/测试版,可下载指定版本
+    function UpdatePanel() {
+      const [d, setD] = React.useState(null);
+      const [msg, setMsg] = React.useState('');
+      const [busy, setBusy] = React.useState(false);
+      const [open, setOpen] = React.useState(false);
+      const check = async (force) => {
+        setBusy(true);
+        try {
+          const r = await api('/update/check' + (force ? '?force=1' : ''));
+          setD(r);
+          setMsg(r.ok ? '' : ('检查失败:' + r.error));
+        } catch (e) { setMsg('检查失败:' + String(e.message || e)); }
+        setBusy(false);
+      };
+      React.useEffect(() => { check(false); }, []);
+      const download = async (r) => {
+        if (!r.asset) { setMsg('这个版本没有可下载的安装包'); return; }
+        const kb = Math.round((r.asset.size || 0) / 1024);
+        if (!window.confirm('下载 ' + r.tag + ' 的安装包?\n' + r.asset.name + '(' + kb + ' KB)\n\n下载后需要到插件管理里「移除 → 安装」,不会自动安装。')) return;
+        setBusy(true);
+        try {
+          const out = await api('/update/download', { url: r.asset.url, name: r.asset.name });
+          setMsg('已下载:' + out.file + '(' + Math.round(out.size / 1024) + ' KB) → 去插件管理「移除 → 安装」');
+        } catch (e) { setMsg('下载失败:' + String(e.message || e)); }
+        setBusy(false);
+      };
+      const cur = (d && d.current) || '';
+      const stable = d && d.stable;
+      const latest = d && d.latest;
+      const statusText = !d ? '检查中…'
+        : !d.ok ? '检查失败'
+          : d.status === 'update' ? ('有新版可用:' + ((d.newest && d.newest.tag) || ''))
+            : '已是最新';
+      const tone = (!d || !d.ok) ? '#888' : (d.status === 'update' ? '#ffb020' : '#7bd88f');
+      return h('div', { style: { ...S.box, marginTop: '10px', textAlign: 'left' } },
+        h('div', {
+          style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', userSelect: 'none' },
+          title: open ? '收起版本列表' : '展开查看所有版本 / 下载',
+          onClick: () => setOpen((v) => !v),
+        },
+          h('span', { style: { width: '12px', color: '#888', fontSize: '12px' } }, open ? '▾' : '▸'),
+          h('span', { style: { fontWeight: 600 } }, '版本更新'),
+          h('span', { style: { fontSize: '11px', color: tone } }, 'v' + (cur || '?') + ' · ' + statusText),
+          h('span', { style: { marginLeft: 'auto', fontSize: '10px', color: '#666' } }, open ? '收起' : '展开'),
+        ),
+        open ? h('div', { style: { marginTop: '8px' } },
+          h('div', { style: { ...S.row, fontSize: '11px' } },
+            h('span', { style: { minWidth: '56px' } }, '当前'),
+            h('span', {}, cur || '?'),
+            h('span', { style: { ...S.muted, marginLeft: '8px' } },
+              '稳定 ' + ((stable && stable.tag) || '?') + ' · 测试 ' + ((latest && latest.tag) || '?')),
+          ),
+          (d && d.releases && d.releases.length > 5)
+            ? h('div', { style: { ...S.muted, fontSize: '10px', marginLeft: '8px' } }, '(共 ' + d.releases.length + ' 个版本,列表里上下滚动查看)')
+            : null,
+          (d && d.releases && d.releases.length)
+            ? h('div', { style: { maxHeight: '142px', overflowY: 'auto', paddingRight: '2px' } }, d.releases.map((r) => h('div', { key: r.tag, style: { ...S.row, marginLeft: '8px' } },
+              h('span', { style: { fontSize: '11px', minWidth: '64px' } }, r.tag),
+              h('span', { style: { fontSize: '10px', color: r.prerelease ? '#e0a030' : '#7bd88f', minWidth: '34px' } }, r.prerelease ? '测试' : '稳定'),
+              h('span', { style: { ...S.muted, fontSize: '10px' } }, (r.publishedAt || '').slice(0, 10)),
+              h('span', { style: { ...S.muted, fontSize: '10px', marginLeft: '6px' } },
+                r.asset ? (Math.round(r.asset.size / 1024) + ' KB') : '无安装包'),
+              (r.version === cur)
+                ? h('span', { style: { fontSize: '10px', color: '#7bd88f', marginLeft: '8px' } }, '当前')
+                : h('button', { type: 'button', style: { ...S.btn, marginLeft: '8px', fontSize: '11px', padding: '2px 8px' }, disabled: busy || !r.asset, onClick: () => download(r) }, '下载'),
+            )))
+            : h('div', { style: { ...S.muted, fontSize: '11px' } }, (d && !d.ok) ? '(版本列表读取失败)' : '(没有历史版本)'),
+          h('div', { style: { ...S.row, marginTop: '6px' } },
+            h('button', { type: 'button', style: { ...S.btn, fontSize: '11px', padding: '3px 10px' }, disabled: busy, onClick: () => check(true) }, busy ? '检查中…' : '检查更新'),
+          ),
+          msg ? h('div', { style: { fontSize: '11px', marginTop: '4px', wordBreak: 'break-all', color: msg.indexOf('已下载') === 0 ? '#7bd88f' : '#ff8080' } }, msg) : null,
+        ) : null,
+      );
+    }
+
     function SettingsView({ onBack, folder }) {
       const [model, setModel] = React.useState('');
       const [apiBase, setApiBase] = React.useState('');
@@ -2194,7 +2270,6 @@ h('div', { style: S.row },
       const [info, setInfo] = React.useState(null);
       const [loading, setLoading] = React.useState(false);
       const [wsExists, setWsExists] = React.useState(true);
-      const [verInfo, setVerInfo] = React.useState(null);
       const [confirmDlg, setConfirmDlg] = React.useState(null);
       const [previewPg, setPreviewPg] = React.useState('');
       const [pfAuto, setPfAuto] = React.useState(false);   // 体检时让有译文的 auto 框参与
@@ -2362,7 +2437,6 @@ h('div', { style: S.row },
       React.useEffect(() => {
         api('/infra').then(setInfra).catch(() => setInfra(null));
         api('/workspace/status').then((w) => { setWsExists(!!(w && w.exists)); setWsGuide((w && w.guide) || ''); }).catch(() => setWsExists(true));
-        api('/version-check').then(setVerInfo).catch(() => setVerInfo({ ok: false }));
         api('/settings')
           .then((d) => setVision({ model: d.model, apiBase: d.apiBase, apiKeySet: !!d.apiKeySet }))
           .catch(() => setVision(null));
@@ -3072,56 +3146,8 @@ h('div', { style: S.row },
                 padding: '6px 10px', display: 'inline-block',
               },
             }, '⚠ 首次使用建议先看完「帮助」手册 —— 流程 / 快捷键 / 双端差异 / OCR 兜底都在里面'),
-            h('div', { style: { marginTop: '8px', fontSize: '11px' } },
-              verInfo
-                ? (verInfo.ok
-                  ? ((verInfo.hasStableUpdate || verInfo.hasBetaUpdate)
-                    ? h('span', { style: { color: '#ffb020' } },
-                        '版本 v' + verInfo.current + ' · '
-                        + (verInfo.hasStableUpdate
-                          ? '稳定版 v' + (verInfo.stable || '?') + ' 可更新 ✅'
-                          : '稳定版已是最新')
-                        + (verInfo.hasBetaUpdate
-                          ? ' · 测试版 v' + (verInfo.beta || verInfo.latest || '?') + ' 可选(测试)'
-                          : ''))
-                    : h('span', { style: { color: '#7ac97a' } },
-                        '版本 v' + (verInfo.current || '?') + ' · 已是最新'))
-                  : h('span', { style: S.muted }, '版本检测失败(可手动再试)'))
-                : h('span', { style: S.muted }, '版本检测中…'),
-              h('button', {
-                type: 'button', style: { ...S.btn, marginLeft: '8px', fontSize: '10px', padding: '2px 6px' },
-                onClick: async () => {
-                  setVerInfo(null);
-                  try { setVerInfo(await api('/version-check?force=1')); }
-                  catch (e) { setVerInfo({ ok: false }); }
-                },
-              }, '检查更新'),
-              verInfo && verInfo.ok && verInfo.hasStableUpdate
-                ? h('button', {
-                    type: 'button', style: { ...S.btn, marginLeft: '6px', fontSize: '10px', padding: '2px 6px' },
-                    title: '下载稳定版安装包到工作区 dist/(然后在插件管理里更新)',
-                    onClick: async () => {
-                      try {
-                        const r = await api('/update-download', { channel: 'stable' });
-                        setMsg(r && r.ok ? '已下载稳定版 v' + r.version + ' → ' + r.path : '下载失败:' + (r && r.error));
-                      } catch (e) { setMsg('下载失败:' + String(e.message || e)); }
-                    },
-                  }, '更新稳定版')
-                : null,
-              verInfo && verInfo.ok && verInfo.hasBetaUpdate
-                ? h('button', {
-                    type: 'button', style: { ...S.btn, marginLeft: '6px', fontSize: '10px', padding: '2px 6px' },
-                    title: '下载测试版安装包到工作区 dist/(然后在插件管理里更新)',
-                    onClick: async () => {
-                      try {
-                        const r = await api('/update-download', { channel: 'beta' });
-                        setMsg(r && r.ok ? '已下载测试版 v' + r.version + ' → ' + r.path : '下载失败:' + (r && r.error));
-                      } catch (e) { setMsg('下载失败:' + String(e.message || e)); }
-                    },
-                  }, '更新测试版')
-                : null,
-            ),
           ),
+          h('div', { style: { maxWidth: '620px', margin: '0 auto' } }, h(UpdatePanel)),
           h('div', { style: S.row },
             h('input', {
               style: { ...S.input, padding: '8px 10px', fontSize: '13px' },

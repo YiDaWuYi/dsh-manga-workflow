@@ -177,7 +177,7 @@ const DEP_MODULES = [
   { pkg: 'PIL', tier: 'base', label: '图像处理(Pillow)' },
   { pkg: 'numpy', tier: 'base', label: 'numpy' },
   { pkg: 'cv2', tier: 'base', label: '图像匹配(OpenCV)' },
-  { pkg: 'requests', tier: 'base', label: '网络请求(requests)' },
+  { pkg: 'requests', tier: 'base', label: '下载模型(huggingface)' },
   { pkg: 'torch', tier: 'ocr', label: 'PyTorch(本地 OCR)' },
   { pkg: 'manga_ocr', tier: 'ocr', label: '日文 OCR(manga-ocr)' },
   { pkg: 'easyocr', tier: 'ocr', label: '韩英 OCR(easyocr)' },
@@ -1639,6 +1639,101 @@ export function createMangaDesk({ pythonPath: pythonPathCfg, scriptsDir: scripts
         }
       }
       return json(res, 200, { ok: true, done, freedMB: Math.round(freed * 10) / 10 })
+    }
+
+    // ---- 版本更新检查(读 GitHub Releases 的 prerelease 标记) ----
+    const RELEASES_API = 'https://api.github.com/repos/YiDaWuYi/dsh-manga-workflow/releases?per_page=20'
+    const _UPD = { at: 0, list: [] }
+    const UPD_TTL = 10 * 60 * 1000
+
+    function currentVersion() {
+      try { return String(JSON.parse(readFileSync(path.join(PLUGIN_DIR || '.', 'package.json'), 'utf8')).version || '') }
+      catch (e) { return '' }
+    }
+    function cmpVer(a, b) {
+      const pa = String(a || '').replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0)
+      const pb = String(b || '').replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0)
+      for (let i = 0; i < 3; i++) {
+        const x = pa[i] || 0, y = pb[i] || 0
+        if (x !== y) return x > y ? 1 : -1
+      }
+      return 0
+    }
+    async function fetchReleases(force) {
+      const now = Date.now()
+      if (!force && _UPD.list.length && now - _UPD.at < UPD_TTL) return _UPD.list
+      const ctl = new AbortController()
+      const timer = setTimeout(() => ctl.abort(), 15000)
+      try {
+        const r = await fetch(RELEASES_API, {
+          headers: { 'User-Agent': 'dsh-manga-workflow', accept: 'application/vnd.github+json' },
+          signal: ctl.signal,
+        })
+        if (!r.ok) throw new Error('GitHub 返回 HTTP ' + r.status)
+        const arr = await r.json()
+        if (!Array.isArray(arr)) throw new Error('GitHub 返回格式异常')
+        const list = arr.filter((x) => x && x.tag_name).map((x) => ({
+          tag: x.tag_name,
+          version: String(x.tag_name).replace(/^v/, ''),
+          name: x.name || x.tag_name,
+          prerelease: !!x.prerelease,
+          publishedAt: x.published_at || '',
+          notes: String(x.body || '').slice(0, 500),
+          asset: (Array.isArray(x.assets) ? x.assets : [])
+            .map((a) => ({ name: a.name, size: a.size, url: a.browser_download_url }))[0] || null,
+        }))
+        _UPD.at = now
+        _UPD.list = list
+        return list
+      } finally { clearTimeout(timer) }
+    }
+
+    if (name === 'update/check') {
+      const force = /[?&]force=1/.test(String(req.url || ''))
+      const cur = currentVersion()
+      try {
+        const list = await fetchReleases(force)
+        const stable = list.find((x) => !x.prerelease) || null
+        const latest = list[0] || null
+        const cands = [stable, latest].filter(Boolean)
+        const newest = cands.slice().sort((a, b) => cmpVer(b.version, a.version))[0] || null
+        const status = newest ? (cmpVer(newest.version, cur) > 0 ? 'update' : 'latest') : 'unknown'
+        return json(res, 200, {
+          ok: true, current: cur, stable, latest, newest, status,
+          checkedAt: Date.now(), releases: list.slice(0, 12),
+        })
+      } catch (e) {
+        const msg = (e && e.name === 'AbortError') ? '连接 GitHub 超时(可能需要代理)' : String((e && e.message) || e)
+        return json(res, 200, { ok: false, current: cur, error: msg, releases: [] })
+      }
+    }
+
+    if (name === 'update/download' && req.method === 'POST') {
+      const raw = await readBody(req)
+      let body = {}
+      try { body = JSON.parse(raw || '{}') } catch {}
+      const url = String(body.url || '')
+      const fname = String(body.name || '').replace(/[\\/:*?"<>|]/g, '_')
+      if (!/^https:\/\/github\.com\/YiDaWuYi\/dsh-manga-workflow\//.test(url)) {
+        return json(res, 400, { ok: false, error: '只允许从本插件仓库下载' })
+      }
+      if (!/\.tgz$/i.test(fname)) return json(res, 400, { ok: false, error: '文件名不对(需要 .tgz)' })
+      const ws = String(readUiSettings().workspaceDir || '').trim() || os.homedir()
+      const dir = path.join(ws, 'dist')
+      try { mkdirSync(dir, { recursive: true }) } catch (e) { /* 忽略 */ }
+      const out = path.join(dir, fname)
+      const ctl = new AbortController()
+      const timer = setTimeout(() => ctl.abort(), 180000)
+      try {
+        const r = await fetch(url, { headers: { 'User-Agent': 'dsh-manga-workflow' }, signal: ctl.signal })
+        if (!r.ok) throw new Error('HTTP ' + r.status)
+        const buf = Buffer.from(await r.arrayBuffer())
+        writeFileSync(out, buf)
+        return json(res, 200, { ok: true, file: out, size: buf.length })
+      } catch (e) {
+        const msg = (e && e.name === 'AbortError') ? '下载超时' : String((e && e.message) || e)
+        return json(res, 500, { ok: false, error: '下载失败: ' + msg })
+      } finally { clearTimeout(timer) }
     }
 
     if (name === 'settings/ui') {
